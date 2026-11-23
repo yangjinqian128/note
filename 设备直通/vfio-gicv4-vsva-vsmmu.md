@@ -15,11 +15,11 @@
 
 相关笔记：
 
-- [GICv4.0和GICv4.1的中断路由区别.md](GICv4.0和GICv4.1的中断路由区别.md) — vLPI/vSGI 路由细节与内存结构架构图
-- [directLPI.md](directLPI.md)、[gic-v3-v4-vsgi-note.md](gic-v3-v4-vsgi-note.md) — GICv4 相关专题
-- [x86_vs_arm64_lpi_vlpi_comparison.md](x86_vs_arm64_lpi_vlpi_comparison.md) — x86/arm64 LPI 直通对比
+- [GICv4.0和GICv4.1的中断路由区别.md](../中断与GIC/GICv4.0和GICv4.1的中断路由区别.md) — vLPI/vSGI 路由细节与内存结构架构图
+- [directLPI.md](../中断与GIC/directLPI.md)、[gic-v3-v4-vsgi-note.md](../中断与GIC/gic-v3-v4-vsgi-note.md) — GICv4 相关专题
+- [x86_vs_arm64_lpi_vlpi_comparison.md](../中断与GIC/x86_vs_arm64_lpi_vlpi_comparison.md) — x86/arm64 LPI 直通对比
 - [irq_bypass_analysis.md](irq_bypass_analysis.md) — irq bypass 机制详解
-- [smmu-suspend-resume-analysis.md](smmu-suspend-resume-analysis.md) — SMMU 挂起恢复
+- [smmu-suspend-resume-analysis.md](../休眠唤醒/smmu-suspend-resume-analysis.md) — SMMU 挂起恢复
 
 ---
 
@@ -143,7 +143,7 @@ SMMUv3 用两级配置结构描述翻译：**STE**（Stream Table Entry，按设
 
 GICv4 为此引入 **vPE（virtual Processing Element）**概念：硬件为每个 vCPU 维护一条记录，内容就是这个 vCPU 当前的物理位置信息。类比：总机（ITS）手上有一本"虚拟工位 → 物理工位"的对照表，喊人（投递中断）时直接查表，不再经管理员（hypervisor）转达。
 
-具体落在硬件上：ITS 里有 **vPE 表**（每个 vCPU 一条，含该 vCPU 的 pending 状态表地址 VPT 等信息）；每个物理 CPU 的 redistributor（GICR）通过 `GICR_VPENDBASER` 寄存器记录"当前哪个 vPE 驻留在我这里"。路由细节与内存结构图见 [GICv4.0和GICv4.1的中断路由区别.md](GICv4.0和GICv4.1的中断路由区别.md)，本文只保留理解所需的最小骨架。
+具体落在硬件上：ITS 里有 **vPE 表**（每个 vCPU 一条，含该 vCPU 的 pending 状态表地址 VPT 等信息）；每个物理 CPU 的 redistributor（GICR）通过 `GICR_VPENDBASER` 寄存器记录"当前哪个 vPE 驻留在我这里"。路由细节与内存结构图见 [GICv4.0和GICv4.1的中断路由区别.md](../中断与GIC/GICv4.0和GICv4.1的中断路由区别.md)，本文只保留理解所需的最小骨架。
 
 ### 2.3 直投的"四件套"
 
@@ -221,7 +221,7 @@ GICv4.1 规范还引入了 **default doorbell**：一个 VM 级别的共享门�
 | doorbell | 每 vPE 一个门铃 LPI | 支持 default doorbell 字段；本分支仍每 vPE 一个门铃 |
 | 一句话 | 设备中断直投 | 设备中断 + IPI 都直投 |
 
-路由与内存结构差异的细节见 [GICv4.0和GICv4.1的中断路由区别.md](GICv4.0和GICv4.1的中断路由区别.md)。
+路由与内存结构差异的细节见 [GICv4.0和GICv4.1的中断路由区别.md](../中断与GIC/GICv4.0和GICv4.1的中断路由区别.md)。
 
 ### 3.5 小结
 
