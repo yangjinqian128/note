@@ -1,0 +1,37 @@
+01-基础知识：ARM64 内存管理基础
+- 理解虚拟地址、物理地址、页表、MMU、TLB
+
+
+
+02-地址转换：Stage-1 / Stage-2
+- 理解 GVA、GPA、HVA、HPA 和两阶段地址转换
+
+
+
+03-KVM 内存管理架构
+- 理解 QEMU、KVM、Linux MM、Memory Slot 的分工
+
+
+
+04-Stage-2 页表实现
+- 理解页表创建、缺页处理、映射、解除映射
+
+
+
+05-TLB 与 TLBI 机制
+- 理解 VMID、TLBI、广播、TLB Shootdown 和维护开销
+
+
+
+06-高级内存管理特性
+- HugePages、Dirty Logging、Balloon、KSM、内存热插拔
+
+
+
+07-IOMMU / SMMU 与设备内存访问
+- 理解 DMA、IOVA、SMMU、Stage-2 与 SVA/PASID 的关系
+
+
+
+08-性能分析与优化
+- 分析 TLB Miss、TLBI 广播、页表遍历、内存访问延迟

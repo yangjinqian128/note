@@ -1,0 +1,17 @@
+第一阶段：中断基础知识
+理解中断、异常、IRQ、FIQ、软中断以及中断处理模型。
+
+第二阶段：Linux 通用 IRQ 子系统
+理解 IRQ Domain、IRQ Descriptor、IRQ Chip、IRQ Flow Handler。
+
+第三阶段：Arm64 异常与中断入口
+理解异常向量、异常级别、寄存器保存、GIC 中断入口及退出。
+
+第四阶段：GICv3 硬件架构
+理解 Distributor、Redistributor、CPU Interface、SGI、PPI、SPI、LPI。
+
+第五阶段：Linux GICv3 驱动实现
+从设备树/ACPI 到 GIC 驱动初始化，再到 IRQ 分发和中断处理。
+
+第六阶段：ITS 和 MSI 中断机制
+理解 PCI MSI/MSI-X、ITS Command Queue、Device/EventID、LPI。

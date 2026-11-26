@@ -1,0 +1,1233 @@
+# 04 | Stage-2 页表实现
+
+> 系列：ARM64 虚拟化内存管理
+> 本章目标：读懂 KVM 为虚拟机维护的"第二层"页表——Stage-2 页表——的完整生命周期：结构（4.1）、建立（4.2）、故障处理（4.3）、删除与修改（4.4），并在章末跟踪一次 Guest 首次访存从 Stage-2 Fault 到建立映射的完整调用链。
+
+---
+
+## 第〇章　前置知识
+
+### 0.1 为什么需要"第二层"页表
+
+虚拟机里的"物理地址"不是真的物理地址。Guest 内核以为自己管理的是物理内存，实际上它看到的是一个虚拟出来的地址空间。ARM 架构用**两级地址翻译**解决这个问题：
+
+```
+Guest 程序看到的地址（GVA）
+        │  Stage-1 翻译：Guest 内核自己的页表（TTBR0/1_EL1）
+        ▼
+中间物理地址（IPA, Intermediate Physical Address）  ← Guest 眼中的"物理地址"
+        │  Stage-2 翻译：KVM 维护的页表（VTTBR_EL2）
+        ▼
+真正的物理地址（PA）
+```
+
+- **Stage-1** 是 Guest 自己管理的：Guest 内核像普通系统一样建立自己的页表、处理自己的缺页。KVM 完全不干预。
+- **Stage-2** 是 KVM 管理的：KVM 为每个 VM 维护一套"IPA → PA"的页表，把 Guest 的中间物理地址映射到宿主机真实物理内存。**本章的全部内容就是这套页表的实现**。
+
+术语对照（首次出现，后文直接使用）：
+
+| 缩写 | 全称 | 含义 |
+|---|---|---|
+| GVA | Guest Virtual Address | Guest 程序/内核使用的虚拟地址 |
+| IPA / GPA | Intermediate/ Guest Physical Address | Stage-1 的输出、Stage-2 的输入 |
+| HVA | Host Virtual Address | QEMU 进程虚拟地址空间里的地址（内存槽 `userspace_addr` 指向的地址） |
+| PA / HPA | Host Physical Address | 真实物理地址 |
+
+一个重要对应关系：KVM 的内存槽（memslot）把一段 HVA 线性映射到一段 IPA（`IPA = HVA - userspace_addr + base_gfn << 12`），所以"IPA→PA"的翻译本质上是在替 QEMU 进程的 HVA 找到宿主物理页。
+
+### 0.2 页表是怎么"分级"的
+
+ARM64 页表是 4 级树（level 0~3），每一级表本身是一个装满 8 字节**描述符**的页。一次翻译 = 从根表出发逐级用地址的若干位做下标、找到叶子描述符、拼出物理地址。为避免每次访问都走一遍，硬件用 TLB 缓存结果（见 0.3）。
+
+页大小（granule）有三种，每种页大小下每级"吃掉"的地址位数不同：
+
+| 页大小 | 每级 index 位数 | 表项数/表 | L3 描述符覆盖 | 常见级数（48-bit VA） |
+|---|---|---|---|---|
+| 4K | 9 | 512 | 4K | 4 级（L0~L3） |
+| 16K | 11 | 2048 | 16K | 4 级 |
+| 64K | 13 | 8192 | 64K | 3 级（L1~L3） |
+
+中间级的描述符有两种形态：
+
+- **表描述符（table）**：指向下一级表，"继续往下走"。
+- **块描述符（block）**：直接映射一大块内存，翻译到此结束。4K 页下 L1 块 = 1GB、L2 块 = 2MB；"块映射"对应 S1 世界里的"大页（huge page）"。
+
+最末级（L3）的叶子是**页描述符（page）**，映射一个页大小的内存。KVM 的 Stage-2 页表完全复用这套格式，区别是**输入地址是 IPA、根寄存器是 VTTBR_EL2、粒度等规格由 VTCR_EL2 决定**（见 4.1.4）。
+
+### 0.3 TLB 与 VMID：为什么 Stage-2 条目要"贴标签"
+
+页表走查要访问 4 次内存（4 级），比直接访问慢得多，所以 CPU 用 TLB 缓存翻译结果。Stage-2 的翻译结果也被缓存（S2 TLB 条目）。
+
+问题来了：两个 VM 的 IPA 空间是各自独立的，VM A 的 IPA `0x4000_0000` 和 VM B 的 IPA `0x4000_0000` 往往映射到不同的 PA。如果 TLB 里只按 IPA 索引，切换 VM 时就会"串台"。解决办法是给每个 VM 分配一个编号——**VMID**（Virtual Machine ID，8 或 16 位），S2 TLB 条目用 `(VMID, IPA)` 做索引；VTTBR_EL2 的高位域持有当前 VM 的 VMID，硬件自动把它打进新填的 TLB 条目里。
+
+这与 S1 世界的 ASID（区分不同进程的地址空间）是同一个思路。VMID 位数少（最多 16 位 = 65536 个），因此 KVM 需要精心管理分配与回收，详见 4.1.6。TLB 失效（invalidation）可按三种粒度进行：单条 IPA、某个 VMID 全部、当前 EL1 全部——4.4.6 会看到 KVM 如何选择。
+
+### 0.4 Stage-2 Fault 如何到达 KVM
+
+S1 缺页会 trap 到 Guest 内核（EL1），而 **S2 的故障没有"Guest 侧的处理者"**——IPA 空间本来就是 KVM 虚构的，Guest 拿它毫无办法。所以硬件在 S2 走查失败时（缺映射/无权限），直接把异常上报到 EL2（hyp 层），KVM 处理完再让 Guest 重试那条指令。这个机制**不需要任何陷阱使能位**——只要 S2 翻译使能，S2 fault 天然去 EL2。异常向量入口与通用 trap 流程（保存 GPR、分发 handler）请见系列笔记 [`arm64_kvm_guest_trap_path.md`](../../../KVM虚拟化/arm64_kvm_guest_trap_path.md)，本章 4.3 从 handler 层接着讲。
+
+### 0.5 本章逻辑主线
+
+一张图概括整章：**结构（4.1）→ 建立（4.2/4.3）→ 修改与删除（4.4）**，其中 4.3 是 4.2 的"入口"——KVM 为 Guest 建立映射的主要时机就是 Guest 触发 Stage-2 Fault 的时候（按需映射，lazy mapping）。
+
+```
+kvm_create_vm             guest 访问未映射的 IPA
+     │ 4.1：初始化 S2 结构        │
+     ▼                          ▼
+VTTBR/VTCR/PGD/VMID      Stage-2 Fault → EL2（4.3）
+     │                          │ kvm_handle_guest_abort → user_mem_abort
+     │                          ▼
+     └──────→  kvm_pgtable_stage2_map()  ← 4.2 页表遍历引擎
+                                      │
+                          mmu_notifier / 脏页跟踪 / VM 销毁（4.4）
+                                      │
+                                      ▼
+                          kvm_pgtable_stage2_unmap() + TLB 失效
+```
+
+---
+
+## 4.1　Stage-2 页表结构
+
+### 4.1.1 它是什么：一个 VM 的"S2 全套装备"
+
+每个 VM 的 Stage-2 翻译由一套数据"装配"起来，先看全景图：
+
+```
+                    ┌─────────────────────────────────────────┐
+                    │            struct kvm（一个 VM）         │
+                    │  kvm->arch                            │
+                    │   ├─ vtcr:  u64        ← S2 规格（4.1.4）│
+                    │   └─ mmu:  kvm_s2_mmu  ← 唯一 canonical  │
+                    │        ├─ vmid.id      ← TLB 标签（4.1.6）│
+                    │        ├─ pgd_phys     ← 页表树物理地址   │
+                    │        └─ pgt ──► struct kvm_pgtable    │
+                    │                     ├─ pgd（拼接表虚拟地址）│
+                    │                     ├─ ia_bits/start_level│
+                    │                     └─ mm_ops（内存回调） │
+                    └────────────┬────────────────────────────┘
+                                 │ kvm_get_vttbr(): pgd_phys | vmid<<48
+                                 ▼
+                        VTTBR_EL2（硬件读它走查 S2 页表树）
+                                 │
+                    ┌────────────▼────────────┐
+                    │  S2 页表树（3 级，4K 页） │
+                    │  L1 拼接表(2页) ──► L2 ──► L3 │
+                    └─────────────────────────┘
+```
+
+要点先行：
+
+1. **页表树本身不保存 VMID**。VMID 与页表是两个独立的东西，只在 VTTBR_EL2 里"汇合"（4.1.5/4.1.6）。
+2. **每个 vCPU 通过 `vcpu->arch.hw_mmu` 指向这套 S2**（`kvm_host.h:655-656`，创建时赋值 `arm.c:852`），硬件下一次切换进 Guest 时用它。
+3. 这套装配在 `kvm_arch_init_vm()`（`arm.c:463`，即 VM 创建阶段；完整链路见 4.1.7）完成，此后 fault 路径只是往页表树里填叶子。
+
+### 4.1.2 struct kvm_s2_mmu：S2 的"控制器"
+
+定义在 `arch/arm64/include/asm/kvm_host.h:166-205`，是理解整章的起点：
+
+```c
+struct kvm_vmid {               /* kvm_host.h:166-168 */
+    atomic64_t id;              /* VMID 编号（高位置放 generation，见 4.1.6） */
+};
+
+struct kvm_s2_mmu {             /* kvm_host.h:170-205 */
+    struct kvm_vmid vmid;
+
+    /*
+     * stage2 entry level table
+     * 两个 kvm_s2_mmu 可以指向同一 pgd（例如非 VHE 超管理器跑在 vEL2、
+     * 或 vHCR_EL2.VM == 0 的 vEL1/EL0 场景，此时用 canonical S2 页表）
+     */
+    phys_addr_t pgd_phys;       /* 入口级表的物理地址 —— VTTBR 的 BADDR 来源 */
+    struct kvm_pgtable *pgt;    /* 页表句柄：持有 pgd 的虚拟地址（4.1.3） */
+
+    /* 每物理 CPU 上最后运行的 vcpu id（用于局部 TLB 冲刷判断） */
+    int __percpu *last_vcpu_ran;
+
+    /* 拆大页时用的内存缓存（见 4.2.7 / 4.4.4） */
+    struct kvm_mmu_memory_cache split_page_cache;
+    uint64_t split_page_chunk_size;
+
+    struct kvm_arch *arch;      /* 指回 kvm->arch，页表引擎靠它取 vtcr */
+};
+```
+
+逐字段解读：
+
+- **`vmid`**：这个 S2 的 VMID。初值为 0（无效），首次运行 vCPU 时才分配（4.1.6）。为什么 VMID 挂在 `kvm_s2_mmu` 而不是 `kvm_arch` 上？因为一个 VM 理论上可以有多套 S2 页表（PVM 的 shadow S2 复用此结构），每套都要自己的 VMID。
+- **`pgd_phys` / `pgt` 为什么并存**：EL1 侧（host 内核）改页表需要**虚拟地址**（`pgt->pgd`），硬件走查页表需要**物理地址**（`pgd_phys`）。两者是同一块内存的两种视角。
+- **`last_vcpu_ran`**：per-CPU 数组，记录每颗物理 CPU 上最后跑的 vCPU id。KVM 用它判断"从这颗 CPU 上次进这个 vCPU 之后，有没有别人动过它的 S2 TLB"（`kvm_arch_vcpu_load()`，`arm.c:1217-1220`），配合 local TLB 失效。
+- **`arch`**：反向指针。页表引擎在 EL2 编译时拿不到 `struct kvm`，靠 `mmu->arch->vtcr` 取规格（`pgtable.c:1903`）。
+
+对应的 `kvm_arch` 中与 S2 相关的字段（`kvm_host.h:265-283`）：
+
+```c
+struct kvm_arch {
+    struct kvm_s2_mmu mmu;      /* 唯一 canonical S2 —— 注意：不是数组 */
+    /* VTCR_EL2 value for this VM */
+    u64    vtcr;                /* 4.1.4 的主角 */
+    ...
+    KABI_FILL_HOLE(refcount_t pinned)  /* VMID 被钉住（DVMBM 场景，4.1.6） */
+    struct mutex config_lock;
+```
+
+反向找 KVM：`kvm_s2_mmu_to_kvm(mmu)` 用 `container_of(mmu->arch, struct kvm, arch)`（`kvm_mmu.h:335-338`）。
+
+### 4.1.3 struct kvm_pgtable：EL1/EL2 共用的"页表句柄"
+
+`struct kvm_pgtable`（`arch/arm64/include/asm/kvm_pgtable.h:373-383`）不是页表本身，而是页表树的"元数据 + 操作接口"：
+
+```c
+struct kvm_pgtable {
+    u32         ia_bits;        /* 输入地址（IPA）位数，如 40 */
+    u32         start_level;    /* 遍历起始级：0/1/2 */
+    kvm_pteref_t pgd;           /* 入口级表（拼接表）的虚拟地址 */
+    struct kvm_pgtable_mm_ops *mm_ops;  /* 内存分配/转换回调 */
+    /* Stage-2 only */
+    struct kvm_s2_mmu *mmu;     /* 指回 kvm_s2_mmu */
+    enum kvm_pgtable_stage2_flags flags;   /* NOFWB / IDMAP */
+    kvm_pgtable_force_pte_cb_t force_pte_cb; /* 强制页级映射（普通 KVM 为 NULL） */
+};
+```
+
+**为什么设计成"句柄"模式**：`hyp/pgtable.c` 这个文件会被编译两份——一份进 EL1 内核（host 侧），一份进 EL2（hyp 侧，pKVM 用）。EL2 环境里没有完整的 `struct kvm`，所以引擎不依赖它，只依赖 `kvm_pgtable` + `mmu` + 回调。回调集 `struct kvm_pgtable_mm_ops`（`kvm_pgtable.h:150-162`）负责所有"环境相关"的事：分配页表页（`zalloc_page`）、物理/虚拟地址互转、cache 维护、引用计数。普通 VM 的回调实例是 `kvm_s2_mm_ops`（`arch/arm64/kvm/mmu.c:916-928`）：
+
+```c
+static struct kvm_pgtable_mm_ops kvm_s2_mm_ops = {
+    .zalloc_page           = stage2_memcache_zalloc_page,   /* 从 vCPU 的 memcache 拿零页 */
+    .zalloc_pages_exact    = kvm_s2_zalloc_pages_exact,     /* PGD 分配（物理连续） */
+    .free_pages_exact      = kvm_s2_free_pages_exact,
+    .free_unlinked_table   = stage2_free_unlinked_table,    /* RCU 延迟释放页表页 */
+    .get_page              = kvm_host_get_page,             /* 页表页引用计数 +1 */
+    .put_page              = kvm_s2_put_page,               /* -1，到 0 归还 */
+    .page_count            = kvm_host_page_count,
+    .phys_to_virt          = kvm_host_va,
+    .virt_to_phys          = kvm_host_pa,
+    .dcache_clean_inval_poc= clean_dcache_guest_page,
+    .icache_inval_pou      = invalidate_icache_guest_page,
+};
+```
+
+注意 `get_page/put_page/page_count` 这组回调：**KVM 对页表页维护引用计数**，为的是"一个表页可能同时被 S2 树内多个位置引用"的场景（如 realm/owner 标注、unlinked 子树）——释放时只有计数归 1 才能安全归还（见 4.4.5）。
+
+### 4.1.4 VTCR_EL2：Stage-2 的"规格说明书"
+
+#### 4.1.4.1 它是什么
+
+硬件走查 S2 页表前，需要知道四件事：**IPA 有多宽**（决定忽略哪些高位）、**页大小**（4K/16K/64K）、**从哪一级开始走**、**内存属性/AF 等特性开关**。这些全部由 `VTCR_EL2`（Virtualization Translation Control Register）规定。它与 S1 的 `TCR_EL1` 地位相同，但**每个 VM 可以有自己的 VTCR**（IPA 宽度是用户态在创建 VM 时指定的！），KVM 把值存在 `kvm->arch.vtcr`，切 VM 时由 `__load_stage2()` 写进寄存器。
+
+#### 4.1.4.2 关键字段
+
+`kvm_get_vtcr()`（`arch/arm64/kvm/hyp/pgtable.c:643-695`）完整展示了每个字段的推导。字段宏定义在 `arch/arm64/include/asm/kvm_arm.h:130-152`（**不在 sysreg.h**）：
+
+| 字段 | 含义 | 本树推导方式（pgtable.c 行号） |
+|---|---|---|
+| **T0SZ** | IPA 位宽 = 64 − T0SZ | `VTCR_EL2_T0SZ(phys_shift)`（:649），`phys_shift` 即 VM 的 IPA size |
+| **SL0** | 起始翻译级（0/1/2） | 由级数反推：`VTCR_EL2_LVLS_TO_SL0(lvls)`（:657） |
+| **TG0** | 页大小 | 编译期定死：`VTCR_EL2_TGRAN`（`kvm_arm.h:202-212`），随 host 页大小 |
+| **PS** | 物理地址位宽 | `kvm_get_parange(mmfr0)`（:648），取 **host** 的 PARange，不是 IPA size |
+| **HA** | 硬件 Access Flag | `CONFIG_ARM64_HW_AFDBM` 下无条件置位，仅 Ampere AC03 勘误例外（:659-674） |
+| **VS** | VMID 位宽（8/16） | `get_vmid_bits(mmfr1) == 16` 则 `VS_16BIT`（:689-692） |
+| SH0/ORGN0/IRGN0 | 共享域与 cache 属性 | 公共位写死 inner-shareable + WBWA（`VTCR_EL2_COMMON_BITS`，`kvm_arm.h:168-169`） |
+
+#### 4.1.4.3 级数是怎么算出来的——以及"拼接表"
+
+`kvm_get_vtcr()` 的核心计算（`pgtable.c:650-657`）：
+
+```c
+/* Use a minimum 2 level page table to prevent splitting
+ * host PMD huge pages at stage2. */
+lvls = stage2_pgtable_levels(phys_shift);
+if (lvls < 2)
+    lvls = 2;
+vtcr |= VTCR_EL2_LVLS_TO_SL0(lvls);
+```
+
+其中 `stage2_pgtable_levels(ipa) = ARM64_HW_PGTABLE_LEVELS(ipa - 4)`（`stage2_pgtable.h:23`），`ARM64_HW_PGTABLE_LEVELS(va_bits) = ((va_bits) - 4) / (PAGE_SHIFT - 3)`（`pgtable-hwdef.h:26`）。
+
+**以默认配置为例**（4K 页 + IPA = 40 位，`KVM_PHYS_SHIFT` 定义于 `kvm_mmu.h:154`；QEMU 未显式指定 IPA size 时 VM type 里 `KVM_VM_TYPE_ARM_IPA_SIZE(type) = 0`，`kvm_init_ipa_range()` 在 `mmu.c:948` 回落到这个默认值）：
+
+```
+stage2_pgtable_levels(40) = ARM64_HW_PGTABLE_LEVELS(36)
+                          = (36 - 4) / (12 - 3) = 32 / 9 = 3（整数除法）
+→ 3 级：L1 → L2 → L3，SL0 = 1，起始级 = L1
+```
+
+为什么 3 级够 40 位？4K 页每级 index 占 9 位，3 级最多覆盖 9×3+12 = 39 位——还差 1 位。答案是 **S2 的入口级表是"拼接表"（concatenated table）**：当起始级需要的 index 位数超过一张表能装下的 9 位时，VTTBR 指向连续多张表，多出来的高位（这里是 IPA[39]）用来选第几张表：
+
+```
+40-bit IPA，4K 页，起始 L1：
+
+IPA[39:30]  │ IPA[29:21]  │ IPA[20:12]  │ IPA[11:0]
+  ↑ 10 位 index
+  ├─ IPA[39]  → 选拼接表的第 0/1 页（PGD 共 2 页 = 1024 项）
+  └─ IPA[38:30] → 表内 512 项下标
+```
+
+KVM 用 `kvm_pgd_pages()`（`pgtable.c:136-144`）计算拼接表页数：
+
+```c
+static u32 kvm_pgd_page_idx(struct kvm_pgtable *pgt, u64 addr)
+{
+    u64 shift = kvm_granule_shift(pgt->start_level - 1); /* May underflow */
+    u64 mask = BIT(pgt->ia_bits) - 1;
+    return (addr & mask) >> shift;      /* 该 IPA 落在第几张拼接表 */
+}
+
+static u32 kvm_pgd_pages(u32 ia_bits, u32 start_level)
+{
+    struct kvm_pgtable pgt = { .ia_bits = ia_bits, .start_level = start_level };
+    return kvm_pgd_page_idx(&pgt, -1ULL) + 1;   /* 最大 IPA 的表号 + 1 */
+}
+```
+
+对默认配置：`shift = granule_shift(0) = 39`，`idx = (2^40-1) >> 39 = 1` → **PGD = 2 页**。几个典型配置的对照：
+
+| 页大小 | IPA 位宽 | 级数 | 起始级 | 块映射可用级 | PGD 页数 |
+|---|---|---|---|---|---|
+| 4K | 40（默认） | 3 | L1 | L1（1GB）、L2（2MB） | 2 |
+| 4K | 48（上限） | 4 | L0 | L1（1GB）、L2（2MB） | 1 |
+| 16K | 40 | 3 | L1 | L2（32MB，MIN_BLOCK_LEVEL=2） | 1 |
+| 64K | 40 | 2 | L2 | L2（512MB） | 1 |
+
+（块映射的最低级 `KVM_PGTABLE_MIN_BLOCK_LEVEL`：4K 页为 1、其他为 2，定义于 `kvm_pgtable.h:22-26`。）
+
+#### 4.1.4.4 谁在什么时候算出 VTCR
+
+VM 创建时：`kvm_init_ipa_range()`（`arch/arm64/kvm/mmu.c:930-961`）校验 IPA size（界于 `ARM64_MIN_PARANGE_BITS=32` 与 `get_kvm_ipa_limit()` 之间）→ 读 sanitized 的 `ID_AA64MMFR0/1_EL1` → `kvm->arch.vtcr = kvm_get_vtcr(mmfr0, mmfr1, phys_shift)`（`mmu.c:958`）。
+
+### 4.1.5 VTTBR_EL2：硬件找页表的"门牌号"
+
+`VTTBR_EL2` 是 S2 的根寄存器，硬件每切换进一个 Guest 都要读它。它的值由 `kvm_get_vttbr()`（`kvm_mmu.h:288-298`）拼装：
+
+```c
+static __always_inline u64 kvm_get_vttbr(struct kvm_s2_mmu *mmu)
+{
+    struct kvm_vmid *vmid = &mmu->vmid;
+    u64 vmid_field, baddr;
+    u64 cnp = system_supports_cnp() ? VTTBR_CNP_BIT : 0;
+
+    baddr = mmu->pgd_phys;
+    vmid_field = atomic64_read(&vmid->id) << VTTBR_VMID_SHIFT;   /* <<48 */
+    vmid_field &= VTTBR_VMID_MASK(kvm_arm_vmid_bits);            /* 按 8/16 位宽截断 */
+    return kvm_phys_to_vttbr(baddr) | vmid_field | cnp;
+}
+```
+
+即 `pgd_phys | (vmid << 48) | CNP`。两个细节：
+
+- **VMID 位数动态截断**：`VTTBR_VMID_MASK(size)`（`kvm_arm.h:294`）按 `kvm_arm_vmid_bits`（8 或 16）掩码——硬件只读低位宽，多余的 generation 位不影响。但 `atomic64_t vmid.id` 本身 64 位（generation 占高位，4.1.6）。
+- `phys_to_ttbr()`（`pgtable.h:1247-1249`）在 52-bit PA 构建下要把 PA[51:48] 折叠进 BADDR 的 [2:0]。KVM 明确不支持 52-bit PA（`kvm_pgtable.h:17-20` 注释）。
+
+真正写寄存器的动作在 `__load_stage2()`（`kvm_mmu.h:304-319`）：
+
+```c
+write_sysreg(arch->vtcr, vtcr_el2);
+write_sysreg(kvm_get_vttbr(mmu), vttbr_el2);
+```
+
+调用点：VHE 切换路径 `hyp/vhe/switch.c:469`、nVHE `hyp/nvhe/switch.c:318`，以及 TLB 失效时的 VMID 切换路径（4.4.6）。
+
+### 4.1.6 VMID 管理：8/16 位编号的"计划分配"
+
+#### 4.1.6.1 问题背景
+
+VMID 最多 16 位（`get_vmid_bits()` 读 `ID_AA64MMFR1_EL1.VMIDBits`，`cpufeature.h:1042-1056`，只可能返回 16 或默认 8），即最多 65536 个。系统里的 VM 可以无限多，所以 VMID 必须**回收复用**。回收的难点在于：VMID 一旦换主，旧 VM 残留在各 CPU TLB 里的 `(旧 VMID, IPA)` 条目会错误命中新 VM——必须先把全系统的 TLB 里该 VMID 的条目刷干净。
+
+#### 4.1.6.2 数据结构与算法（`arch/arm64/kvm/vmid.c`）
+
+```
+vmid.id（64 位原子）
+├─ 高位：generation（代数）
+└─ 低 8/16 位：VMID 编号（位图索引）
+```
+
+- `vmid_map`：全局位图，标记编号占用（`vmid.c:23`）。
+- `active_vmids`：per-CPU，记录**当前 CPU 上正处于活跃状态**的 VMID——"这个 VMID 在这颗 CPU 的 TLB 里可能还有条目"。
+- `kvm_arm_vmid_update()`（`vmid.c:155-187`）在 **vCPU 进入 Guest 前**调用（唯一调用点 `arm.c:1861`，位于 `kvm_arch_vcpu_ioctl_run()` 内、`preempt_disable()` 之后——注意**不是** `kvm_arch_vcpu_load()`）：
+  - 快路径：本 CPU 的 active VMID 已是这个 VM 且 generation 匹配 → cmpxchg 返回（`vmid.c:172-176`）。
+  - 慢路径：取 `cpu_vmid_lock`；generation 不匹配则 `new_vmid()`（`vmid.c:99-147`）——位图有空位就直接占（`vmid.c:139`）；**位图耗尽**则 `generation++` 并 `flush_context()`（`vmid.c:49-77`），后者清空所有 per-CPU 的 active_vmids 并 `kvm_call_hyp(__kvm_flush_vm_context)` **广播刷掉全系统 TLB**（`vmid.c:76`），然后所有旧编号全部可安全复用。
+  - generation 就是"换一代"的计数器：`vmid_gen_match()`（`vmid.c:46-47`）检查 VM 手里的 vmid.id 高位是否还等于当前 generation，不匹配说明编号被换主了，必须重新分配。
+- vCPU 调度出去时 `kvm_arch_vcpu_put()` 调 `kvm_arm_vmid_clear_active()`（`arm.c:1298`），把该 CPU 的 active 标记清掉，向分配器宣告"这颗 CPU 上这个 VMID 的 TLB 条目不再被维护"。
+- **pinned VMID**：`kvm_arm_pinned_vmid_get/put()`（`vmid.c:189/:230`）把 VMID 钉住不参与回收（DVMBM 场景，`kvm->arch.pinned` 计数）；`new_vmid()` 对 pinned VM 直接沿用原编号（`vmid.c:120-121`）。
+- 启动时 `kvm_arm_vmid_alloc_init()`（`vmid.c:253-277`）建位图，并 `WARN_ON(NUM_USER_VMIDS - 1 <= num_possible_cpus())`——**可用 VMID 数必须多于 CPU 数**（`vmid.c:261`），否则回绕后必然分配失败。
+
+#### 4.1.6.3 VMID 与 Stage-2 页表的关系（小结）
+
+| 问题 | 答案 |
+|---|---|
+| VMID 存在哪里 | `kvm_s2_mmu.vmid.id`（不是 `kvm_arch.vmid`） |
+| 何时分配 | 首次 run 时惰性分配（`new_vmid()`），创建 VM 时 id = 0（无效） |
+| 与页表树的关系 | 无关。页表树是数据，VMID 是 TLB 标签；两者在 `kvm_get_vttbr()` 汇合进 VTTBR |
+| 与 VTCR 的关系 | VTCR 的 **VS** 位（8/16 位）与 VTTBR 的 VMID 字段宽度必须一致，二者同源于 `ID_AA64MMFR1_EL1.VMIDBits`（`pgtable.c:689-692` vs `kvm_mmu.h:247-252`） |
+| 为什么每个 VM 一个 VMID | S2 TLB 条目按 `(VMID, IPA)` 索引；不同 VM 的 IPA 空间互相独立，必须隔离 |
+
+### 4.1.7 初始化全链路：从 ioctl 到 PGD 落盘
+
+把 4.1.4~4.1.6 串起来，VM 创建时 Stage-2 的装配顺序（每步均已核实行号）：
+
+```
+用户态 QEMU：KVM_CREATE_VM ioctl
+  kvm_vm_ioctl_create_vm()                          virt/kvm/kvm_main.c:5719
+    kvm_create_vm(type)                                     kvm_main.c:1228
+      kvm_arch_init_vm(kvm, type)                           kvm_main.c:1304
+        kvm_arch_init_vm()                             arch/arm64/kvm/arm.c:463
+          kvm_init_stage2_mmu(kvm, &kvm->arch.mmu, type)              arm.c:510
+            kvm_init_ipa_range()                          arch/arm64/kvm/mmu.c:930
+              ├─ phys_shift = KVM_VM_TYPE_ARM_IPA_SIZE(type)     mmu.c:940
+              │   （=0 时回落 KVM_PHYS_SHIFT=40）                   mmu.c:948
+              └─ kvm->arch.vtcr = kvm_get_vtcr(mmfr0, mmfr1, phys_shift)
+              │                                                 mmu.c:958
+              │   kvm_get_vtcr()                    arch/arm64/kvm/hyp/pgtable.c:643
+              │     ├─ T0SZ / SL0 / PS / HA / PBHA / VS 逐项推导（4.1.4）
+            __kvm_init_stage2_mmu(kvm, mmu)                     mmu.c:963
+              ├─ pgt = kzalloc(sizeof(*pgt))                    mmu.c:973
+              ├─ mmu->arch = &kvm->arch                         mmu.c:977
+              ├─ kvm_pgtable_stage2_init(pgt, mmu, &kvm_s2_mm_ops)   mmu.c:978
+              │     └─ __kvm_pgtable_stage2_init()           hyp/pgtable.c:1897
+              │           ├─ ia_bits  = VTCR_EL2_IPA(vtcr)           :1904
+              │           ├─ start_level = TGRAN_SL0_BASE - SL0      :1906
+              │           ├─ pgd_sz = kvm_pgd_pages(...) * PAGE_SIZE :1913
+              │           ├─ pgt->pgd = mm_ops->zalloc_pages_exact(pgd_sz)  :1914
+              │           │     └─ kvm_s2_zalloc_pages_exact()      mmu.c:260
+              │           │           └─ alloc_pages_exact(..., GFP_KERNEL_ACCOUNT
+              │           │                                   | __GFP_ZERO) mmu.c:255-258
+              │           └─ dsb(ishst)  ← 保证清零的 PGD 对硬件 walker 可见 :1926
+              ├─ alloc_percpu(mmu->last_vcpu_ran)               mmu.c:982
+              └─ mmu->pgt = pgt; mmu->pgd_phys = __pa(pgt->pgd) mmu.c:995-996
+```
+
+至此：VTCR 就绪、PGD 已分配清零、VMID 尚未分配（等首次 run）。**PGD 是零页**——所有表项无效，Guest 的任何访问都会触发 Stage-2 translation fault，这正是 4.3 的起点。
+
+### 4.1.8 小结与自测
+
+**小结**：Stage-2 的结构可以浓缩成"三个寄存器值 + 一棵树 + 一个编号"：VTCR_EL2 定规格、VTTBR_EL2 指树根、VMID 打标签；树由 `kvm_pgtable` 句柄 + `mm_ops` 回调驱动，EL1 建、EL2 读。
+
+**自测**：
+1. 默认配置（4K 页 + 40-bit IPA）下 S2 页表有几级？起始于哪一级？PGD 占几个物理页？为什么需要拼接表？
+2. `kvm_s2_mmu.pgd_phys` 与 `pgt->pgd` 是什么关系？各被谁使用？
+3. VMID 为什么要回收？回绕（rollover）时 KVM 做了什么动作保证安全？
+4. `kvm_arm_vmid_update()` 在什么时机被调用？为什么放在 `kvm_arch_vcpu_ioctl_run()` 里而不是 `kvm_arch_vcpu_load()` 里？
+
+## 4.2　Stage-2 映射建立
+
+### 4.2.1 谁建映射？——EL1 建、EL2 只读的"分权设计"
+
+Stage-2 页表树由 **EL1（host 内核）** 建立和维护，**EL2（hyp）** 只读地使用它：
+
+- 建立映射需要查宿主页表、拿 `struct page`、分配内存、可能睡眠——这些只有在完整内核环境（EL1）才能做。
+- 硬件（EL2 视角下的 MMU）自动走查这棵树，pKVM 场景下 hyp 侧也会以**非共享**模式遍历，但 hyp 编译单元明确拒绝并发共享遍历（`KVM_PGTABLE_WALK_SHARED` 直接返回 `-EPERM`，`kvm_pgtable.h:312-322`）。
+
+因此 `hyp/pgtable.c` 被设计成"EL1 写、EL2 只读"都安全的一套引擎（见 4.2.4 的锁与并发协议）。建立映射有两条入口：
+
+| 入口 | 场景 | 持锁 |
+|---|---|---|
+| `user_mem_abort()` → `kvm_pgtable_stage2_map(..., HANDLE_FAULT\|SHARED)` | Guest 触发 fault（**最常见**，4.3） | `mmu_lock` **读锁** |
+| `kvm_phys_addr_ioremap()`（`mmu.c:1250-1251`，flags=0） | 创建 VM 时映射 GIC 等 MMIO 区域 | `mmu_lock` 写锁 |
+
+### 4.2.2 S2 描述符的"零件箱"：一个 64 位数的构成
+
+Stage-2 的每一级表里都是 8 字节描述符，三种形态靠最低两位区分（`pgtable.c:23-26`、`kvm_pgtable.h:40`）：
+
+```
+bit1  bit0
+ 0     0     无效（未映射 / 或编码 owner 与 LOCKED 等无效态，见下）
+ 0     1     块描述符（block，L0~L2 的叶子）
+ 1     1     表描述符（table，L0~L2）/ 页描述符（page，L3 的叶子）
+```
+
+判断函数 `kvm_pte_table()`（`pgtable.c:146-155`）把"L3 上有效且 bit1=1"当作页而非表——同一编码在 L0~L2 是表、在 L3 是页。**没有** `kvm_pte_block()` 这类函数，"有效且非表"即块。叶子描述符的完整位域（`kvm_init_valid_leaf_pte()`，`pgtable.c:176-187`）：
+
+```
+63        58 55 54     51  50    47           12 11 10  9 8   7 6   5 2   1 0
+┌───────────┬──┬─┬──────┬─┬────────┬─────────────┬───┬──┬─────┬──┬─────┬──┬──┐
+│ SW3..SW0  │XN│ │ DBM  │ │   PA   │  输出地址    │   │AF│ SH  │S2AP│Mem  │1 │0 │
+└───────────┴──┴─┴──────┴─┴────────┴─────────────┴───┴──┴─────┴──┴─────┴──┴──┘
+  软件保留位   禁止执行        PA[47:12]（页）      AF=1 共享域  访问权限  AttrIndx VALID
+  [58:55]    [54]   [51]      / PA[29:21]（块）    [10]  [9:8]   [7:6]   [5:2]
+```
+
+关键位（宏定义集中在 `pgtable.c:47-64`）：
+
+| 位域 | 宏 | 含义 |
+|---|---|---|
+| [7:6] S2AP | `S2_S2AP_R/W`（BIT(6)/BIT(7)，`pgtable.c:48-49`） | Stage-2 访问权限：00=无访问、01=只读、10=只写、11=读写 |
+| [5:2] AttrIndx | `S2_MEMATTR`（`pgtable.c:47`） | 指向 VTCR_EL2 定义的内存类型（Normal / Device-nGnRE / Normal-NC） |
+| [9:8] SH | `S2_SH`（`pgtable.c:50`） | 共享域：KVM 恒用 Inner-Shareable（3） |
+| [10] AF | `S2_AF`（`pgtable.c:52`） | Access Flag（4.3.6） |
+| [51] DBM | `S2_DBM`（`pgtable.c:64`） | Dirty Bit Modifier（HDBSS 特性，4.4.4） |
+| [54] XN | `S2_XN`（`pgtable.c:62`） | eXecute Never：置 1 禁止取指 |
+| [58:55] SW | `S2_SW0..3` | KVM 软件保留位（pKVM 页状态、PVM 证明位） |
+
+**地址位注意**：页描述符存 PA[47:12]；块描述符的粒度随级变化——L2 块存 PA[47:21]（2MB 对齐）、L1 块存 PA[47:30]（1GB 对齐）。`kvm_init_valid_leaf_pte()` 按 level 选择 type 位，`kvm_phys_to_pte()` 负责地址位摆放。
+
+### 4.2.3 属性转换：从 `KVM_PGTABLE_PROT_*` 到硬件位
+
+调用方（fault 路径）不直接写位，而是传一个逻辑权限枚举 `kvm_pgtable_prot`（`kvm_pgtable.h:191-209`：`X/W/R/DEVICE/DBM/NORMAL_NC/SW0-3`）。`stage2_set_prot_attr()`（`pgtable.c:726-770`）把它翻译成上面表格里的位：
+
+```c
+/* 内存类型：三者互斥，Normal 是缺省 */
+switch (prot & (KVM_PGTABLE_PROT_DEVICE | KVM_PGTABLE_PROT_NORMAL_NC)) {
+case KVM_PGTABLE_PROT_DEVICE:                       /* 设备 MMIO：nGnRE，且禁止执行 */
+    if (prot & KVM_PGTABLE_PROT_X) return -EINVAL;
+    attr = KVM_S2_MEMATTR(pgt, DEVICE_nGnRE);  break;
+case KVM_PGTABLE_PROT_NORMAL_NC:                    /* Normal Non-Cacheable（VFIO） */
+    ... attr = KVM_S2_MEMATTR(pgt, NORMAL_NC); break;
+default:
+    attr = KVM_S2_MEMATTR(pgt, NORMAL);             /* 普通 RAM：WBWA */
+}
+
+if (!(prot & KVM_PGTABLE_PROT_X))   attr |= KVM_PTE_LEAF_ATTR_HI_S2_XN;
+if (prot & KVM_PGTABLE_PROT_R)      attr |= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R;
+if (prot & KVM_PGTABLE_PROT_W)      attr |= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W;
+#ifdef CONFIG_ARM64_HDBSS
+if (prot & KVM_PGTABLE_PROT_DBM)    attr |= KVM_PTE_LEAF_ATTR_HI_S2_DBM;
+#endif
+attr |= FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S2_SH, KVM_PTE_LEAF_ATTR_LO_S2_SH_IS);
+attr |= KVM_PTE_LEAF_ATTR_LO_S2_AF;                 /* 建映射时软件置 AF */
+attr |= prot & KVM_PTE_LEAF_ATTR_HI_SW;             /* 透传软件位 */
+```
+
+`KVM_S2_MEMATTR(pgt, attr)`（`pgtable.c:724` → `PAGE_S2_MEMATTR`，`pgtable-prot.h:96-104`）按是否有 **FWB**（FEAT_S2FWB，`stage2_has_fwb()` `pgtable.c:697-703`）选不同的 AttrIndx 编号（`memory.h:149-159`：非 FWB 时 Normal=0xf、Device_nGnRE=0x1；FWB 时 Normal=6），经 `PTE_S2_MEMATTR(t) = t << 2`（`pgtable-hwdef.h:189`）落位。
+
+### 4.2.4 遍历引擎：kvm_pgtable_walk 的"访问者模式"
+
+所有 Stage-2 操作（map/unmap/split/age/flush…）共用一套遍历框架：调用方构造一个 `kvm_pgtable_walker`（`kvm_pgtable.h:291-295`）——回调函数 + 参数 + 标志——交给 `kvm_pgtable_walk()`（`pgtable.c:339-358`）逐级回调。
+
+**遍历推进方式**（`__kvm_pgtable_visit()`，`pgtable.c:227-291`）：
+1. `READ_ONCE(*ptep)` 读当前描述符（`pgtable.c:235`）；
+2. 若设了 `TABLE_PRE`，下降前回调一次（map 用它做"表→块合并"，见 4.2.5）；
+3. 若是表描述符 → 递归进入下一级；**递归返回后回调一次 `TABLE_POST`**（unmap/destroy 用它"子树清空后收尾"，4.4.2）；
+4. 若是叶子/无效项 → 回调 `LEAF`，然后 `addr += kvm_granule_size(level)` 步进到下一个表项；
+5. 回调后**重读**描述符再判表/非表（`pgtable.c:265`）——因为并发者可能刚把它改了。
+
+**遍历的并发协议**（`kvm_pgtable.h:302-358`）——这是本引擎最巧妙的部分：
+
+- `KVM_PGTABLE_WALK_SHARED`（共享遍历）：host 侧（fault 路径持 `mmu_lock` 读锁）允许与**其他共享遍历者**并发。`kvm_pgtable_walk_begin()` 只做一件事——`rcu_read_lock()`（`kvm_pgtable.h:341-353`），配合页表页的 RCU 延迟释放（4.4.5）保证"遍历中页不会被 free"。PTE 写入则用 `cmpxchg`（`stage2_try_set_pte()`，`pgtable.c:873-881`）乐观并发。
+- 非共享遍历：begin/end 什么都不做，由调用方保证 `mmu_lock` 写锁独占，PTE 写入用 `WRITE_ONCE`。
+- **-EAGAIN 协议**：共享遍历者发现 PTE 被并发改过（cmpxchg 失败），回调返回 `-EAGAIN`。`kvm_pgtable_walk_continue()`（`pgtable.c:205-222`）规定：若带 `KVM_PGTABLE_WALK_HANDLE_FAULT`（fault 路径），`-EAGAIN` **终止遍历并上抛**——最终让 Guest 重试指令，而不是在内核里空转等待。
+
+### 4.2.5 kvm_pgtable_stage2_map 逐段：一次"按需种树"
+
+入口（`pgtable.c:1217-1249`）：
+
+```c
+int kvm_pgtable_stage2_map(struct kvm_pgtable *pgt, u64 addr, u64 size,
+                           u64 phys, enum kvm_pgtable_prot prot,
+                           void *mc, enum kvm_pgtable_walk_flags flags)
+{
+    struct stage2_map_data map_data = {
+        .phys  = ALIGN_DOWN(phys, PAGE_SIZE),
+        .mmu   = pgt->mmu,
+        .memcache = mc,                    /* vCPU 的页表页内存缓存 */
+        .force_pte = pgt->force_pte_cb && pgt->force_pte_cb(...),
+    };
+    struct kvm_pgtable_walker walker = {
+        .cb = stage2_map_walker,
+        .flags = flags | KVM_PGTABLE_WALK_TABLE_PRE | KVM_PGTABLE_WALK_LEAF,
+        .arg = &map_data,
+    };
+    ...
+    ret = stage2_set_prot_attr(pgt, prot, &map_data.attr);  /* 4.2.3 的翻译 */
+    ...
+    ret = kvm_pgtable_walk(pgt, addr, size, &walker);
+    dsb(ishst);                              /* 新 PTE 对硬件 walker 可见后才返回 */
+    return ret;
+}
+```
+
+`dsb(ishst)` 是必须的：页表写入是普通内存写，不保证对其他观察者（硬件 MMU）立即可见，返回前要发布。
+
+回调 `stage2_map_walker()`（`pgtable.c:1202-1215`）只有两个分支，核心逻辑在 `stage2_map_walker_try_leaf()`（`pgtable.c:1062-1136`）：
+
+**第一问：这里能放叶子吗？**（`stage2_leaf_mapping_allowed()`，`pgtable.c:1051-1060`）
+1. `force_pte` 且当前不是最末级 → 否（要求页级粒度，如 realm/owner 标注场景）；
+2. `kvm_block_mapping_supported()`（`pgtable.c:104-118`）：当前级 ≥ `KVM_PGTABLE_MIN_BLOCK_LEVEL`（块映射最低级，4K 页为 L1）**且**映射范围不超出请求区间 **且** 物理地址按本级粒度对齐 **且** IPA 按本级粒度对齐。
+3. 若当前项是**无效**的：可以放叶子（新建映射）；若已有**有效**描述符：只有"与已有映射完全一致或仅权限位不同"（`stage2_pte_needs_update()`，`pgtable.c:850-856`，比较时忽略 S2AP/XN 权限位）才继续，否则返回 `-E2BIG` 让上层拆表。
+
+**第二问：放什么样的叶子？**（`stage2_map_walker_try_leaf()` 主体，`pgtable.c:1074-1077`）
+
+```c
+if (kvm_phys_is_valid(phys))
+    new = kvm_init_valid_leaf_pte(phys, data->attr, ctx->level); /* 有效映射 */
+else
+    new = kvm_init_invalid_leaf_owner(data->owner_id);            /* owner 标注 */
+```
+
+**第三问：装上去之前要做什么？**（`pgtable.c:1109-1122`）
+1. `stage2_try_break_pte()`（`pgtable.c:897-934`）：把旧描述符替换成 `KVM_INVALID_PTE_LOCKED`（无效项 + BIT(10) 上锁标记，`pgtable.c:79`）。这是 **BBM（Break-Before-Make）**：替换前必须"打断"旧映射——若旧项是有效块/表，还要同步做 TLB 失效（`pgtable.c:914-928`，块/表走 `kvm_tlb_flush_vmid_range`、叶子走 `__kvm_tlb_flush_vmid_ipa`），防止新旧条目在 TLB 里短暂共存造成错误命中。共享遍历下这个替换是 `cmpxchg`，抢不到就 `-EAGAIN`。
+2. **cache 维护（CMO）先于安装**：新映射可缓存则 dcache clean+invalidate；可执行则 icache invalidate（`pgtable.c:1112-1122`）——保证 Guest 将来读到的是正确内容（4.3.5 会再提）。
+
+**最后一步：装叶子**——`stage2_make_pte()`（`pgtable.c:936-946`）：
+
+```c
+WARN_ON(!stage2_pte_is_locked(*ctx->ptep));   /* 必须已处于 LOCKED 态 */
+if (stage2_pte_is_counted(new))
+    mm_ops->get_page(ctx->ptep);              /* 新有效项 → 所在表页引用 +1 */
+smp_store_release(ctx->ptep, new);            /* release 语义发布 */
+```
+
+**叶子放不下怎么办**——`stage2_map_walk_leaf()`（`pgtable.c:1156-1191`）处理 `try_leaf` 返回 `-E2BIG` 的情形（块映射条件不满足、或已有映射需要细分）：
+
+```c
+ret = stage2_map_walker_try_leaf(ctx, data);
+if (ret != -E2BIG)
+    return ret;
+if (WARN_ON(ctx->level == KVM_PGTABLE_MAX_LEVELS - 1))   /* 最末级不可能 E2BIG */
+    return -EINVAL;
+if (!data->memcache)
+    return -ENOMEM;                            /* 没有页表页缓存：就地失败 */
+childp = mm_ops->zalloc_page(data->memcache);  /* 从 vCPU memcache 拿一张零页 */
+if (!childp)
+    return -ENOMEM;
+if (!stage2_try_break_pte(ctx, data->mmu)) {   /* 再抢一次 LOCKED */
+    mm_ops->put_page(childp);
+    return -EAGAIN;
+}
+/* 已有块映射 → 替换成表，块内的其余地址之后按需再映射 */
+new = kvm_init_table_pte(childp, mm_ops);
+stage2_make_pte(ctx, new);
+return 0;
+```
+
+随后遍历器递归进入这张新表，在新一级里重新走"能放块吗"的判断。
+
+**`TABLE_PRE` 回调**（`stage2_map_walk_table_pre()`，`pgtable.c:1138-1154`）干的是反向的事：下降前先试一次"这块区域能不能直接升级成一个更大的块"——能，则用块覆盖整棵子树，并把脱离的表通过 `free_unlinked_table` 走 RCU 延迟释放（`pgtable.c:1152`）。**页表分配不在这里**，只在 `map_walk_leaf` 里。
+
+### 4.2.6 Block Mapping：什么时候用大块、为什么重要
+
+把 4.2.5 的条件归纳成一句话：**当前级允许块映射、IPA 与 PA 双双按块大小对齐、块完整落在请求区间内**——三个条件齐了，KVM 就放一个块描述符而不是往下建表。价值：
+
+1. **TLB 覆盖翻倍**：一个 2MB 块描述符让一次 TLB 条目覆盖 512 个页，Guest 大页工作集的 TLB 命中率大幅提升；
+2. **省页表内存**：2MB 区间用块只需上级 1 个表项，页级要 513 个表项（1 张 L3 表 + 1 个 L2 项）；
+3. **省 fault**：2MB 区域只 fault 一次。
+
+对齐条件（`kvm_block_mapping_supported()` 的 `IS_ALIGNED(addr, granule)`）意味着：THP（Transparent Huge Page，宿主侧透明大页）的 HVA 与 IPA 必须同步对齐——这正是 4.3.5 里 `transparent_hugepage_adjust()` 检查 `fault_supports_stage2_huge_mapping()` 的原因。
+
+### 4.2.7 stage2_split：把块拆回表
+
+有时需要反过来：把已存在的块映射拆成页级（典型场景是开启脏页跟踪后要按页捕获写，见 4.4.4）。`kvm_pgtable_stage2_split()`（`pgtable.c:1885-1895`）走 `stage2_split_walker`（`pgtable.c:1816-1883`）：
+
+1. 遇到有效块（L1/L2）→ 在 memcache 容量允许时用 `kvm_pgtable_stage2_create_unlinked()`（`pgtable.c:1742-1793`）**先建一棵脱离根的新子树**（`SKIP_BBM_TLBI | SKIP_CMO` 标志，此时不刷 TLB 不做 CMO）；
+2. `stage2_try_break_pte()` 打断旧块（这次要刷 TLB）；失败则 `free_unlinked` 回滚并 `-EAGAIN`；
+3. 安装指向新子树的表描述符，`dsb(ishst)` 发布（`pgtable.c:1879-1881`）。
+
+先建后换的次序保证"打断窗口"里不会让硬件看到半成品表。上层调用者是 `kvm_mmu_split_huge_pages()`（`mmu.c:120-160`，持 `mmu_lock` 写锁，按 chunk 循环），入口是开启 dirty logging 时的 `kvm_mmu_split_memory_region()`（`mmu.c:1387`）。
+
+### 4.2.8 小结与自测
+
+**小结**：`kvm_pgtable_stage2_map()` 是"按需种树"的发动机——能放块就放块，放不了就分配下一级表继续；每次 PTE 变更都遵循 BBM + LOCKED + release 发布的并发协议，共享遍历冲突用 `-EAGAIN` 上抛交给 Guest 重试。
+
+**自测**：
+1. 为什么替换已有描述符前要先写成 `KVM_INVALID_PTE_LOCKED`？不写会有什么问题？
+2. `stage2_map_walk_leaf()` 里分配页表用的是谁的内存？为什么不能直接用 `alloc_page()`？
+3. 一个 2MB 对齐的 THP 首次 fault，`kvm_pgtable_stage2_map()` 会新建几张页表？映射落在哪一级？
+4. `dsb(ishst)` 在 map 尾部的作用是什么？去掉会怎样？
+
+## 4.3　Stage-2 Fault 处理
+
+### 4.3.1 背景：Guest 的一次访问如何变成 KVM 的"活儿"
+
+Guest 执行一条访问内存的指令时，硬件要连走两级翻译：
+
+```
+① Stage-1 走查（Guest 自己的页表，TTBRx_EL1）
+   ├─ 成功 → 得到 IPA
+   └─ 失败 → 异常上报 EL1（Guest 自己处理，KVM 无感）
+② Stage-2 走查（KVM 的页表，VTTBR_EL2）
+   ├─ 成功 → 拼出 PA，正常访问
+   └─ 失败 → 异常上报 EL2（KVM 必须处理！）
+```
+
+Stage-2 走查失败分三种原因（4.3.3），硬件把异常送到 EL2 的向量表，经 KVM 保存现场后（入口细节见系列笔记 [`arm64_kvm_guest_trap_path.md`](../../../KVM虚拟化/arm64_kvm_guest_trap_path.md)）走到本章的主角。Dispatch 链条（每步行号已核实）：
+
+```
+kvm_arch_vcpu_ioctl_run()                 arch/arm64/kvm/arm.c:1799
+  kvm_arm_vcpu_enter_exit()               arm.c:1778
+    __kvm_vcpu_run()  ← EL2/EL1 切换、Guest 运行、异常出口   arm.c:1783
+  handle_exit(vcpu, ret)                  arm.c:1994-2000
+    handle_exit() 返回约定：>0 回 Guest，<0 出错，0 退出到用户态   handle_exit.c:460-463
+      case ARM_EXCEPTION_TRAP: handle_trap_exceptions()   handle_exit.c:439-456
+        kvm_get_exit_handler()            handle_exit.c:379-385
+          arm_exit_handlers[ESR_ELx_EC(esr)]   handle_exit.c:348-370
+            [ESR_ELx_EC_DABT_LOW(0x24)] = kvm_handle_guest_abort   :368
+            [ESR_ELx_EC_IABT_LOW(0x20)] = kvm_handle_guest_abort   :366
+```
+
+数据异常（DABT，EC=0x24）与指令异常（IABT，EC=0x20）进入同一个 handler，靠 ESR 里的信息区分。
+
+### 4.3.2 三件"物证"：ESR_EL2 / HPFAR_EL2 / FAR_EL2
+
+异常进 EL2 时，硬件把"案发现场"写入三个寄存器，KVM 在异常入口把它们存进 `vcpu->arch.fault.*`（读接口都在 `kvm_emulate.h`）：
+
+| 寄存器 | 内容 | KVM 读取 |
+|---|---|---|
+| **ESR_EL2** | 异常综合信息：EC（类别）+ ISS（数据异常时含 FSC 故障状态码、WnR 写标志、S1PTW 标志） | `kvm_vcpu_get_esr()`（`kvm_emulate.h:441-444`） |
+| **HPFAR_EL2** | **出错 IPA** 的 [47:12]（S2 走查失败的目标地址） | `kvm_vcpu_get_hfar()`（`:456-459`） |
+| **FAR_EL2** | 出错 **VA**（S1 失败才有意义；S2 失败时通常没卵用） | — |
+
+**ESR 的解码**（宏定义在 `arch/arm64/include/asm/esr.h:71-74`、`:110-124`）：
+
+```
+ESR_EL2 [31:26] EC   = 0x24 DABT / 0x20 IABT
+        [24:0]  ISS：数据异常时：
+               [6]   WnR   = 1 写访问（kvm_vcpu_dabt_iswrite，kvm_emulate.h:507-510）
+               [7]   S1PTW = 1 本次访问是 Guest 页表走查产生的（kvm_vcpu_abt_iss1tw，:501-504）
+               [5:2] FSC 类型（见下表），[1:0] FSC 级别
+```
+
+**FSC（Fault Status Code）解码**——`kvm_vcpu_trap_get_fault_type()` 取 `esr & 0x3C`（`kvm_emulate.h:548-551`），`kvm_vcpu_trap_get_fault_level()` 取 `esr & 0x03`（`:553-556`）：
+
+| xFSC[5:2] | 含义 | 宏（esr.h） |
+|---|---|---|
+| 0b0001 | **Translation Fault**：该 IPA 无映射（或表项无效） | `ESR_ELx_FSC_FAULT`（0x04） |
+| 0b0010 | **Access Flag Fault**：表项有效但 AF=0 | `ESR_ELx_FSC_ACCESS`（0x08） |
+| 0b0011 | **Permission Fault**：有映射但权限不足（读写/执行/S2AP） | `ESR_ELx_FSC_PERM`（0x0C） |
+| 0b0100/0101 | External Abort（SEA / SEATTW） | `ESR_ELx_FSC_EXTABT`（0x10）等 |
+| [1:0] | 走查在哪一级失败：0~3 | `ESR_ELx_FSC_LEVEL`（0x03） |
+
+**HPFAR 的还原**：HPFAR_EL2 用位 [39:4] 存 IPA[47:12]，低 4 位保留。KVM 读回（`kvm_emulate.h:461-464`）：
+
+```c
+static __always_inline phys_addr_t kvm_vcpu_get_fault_ipa(const struct kvm_vcpu *vcpu)
+{
+    return ((phys_addr_t)vcpu->arch.fault.hpfar_el2 & HPFAR_MASK) << 8;
+}                                   /* HPFAR_MASK = ~UL(0xf)，kvm_arm.h:386 */
+```
+
+注意本树**没有** `hpfar_to_ipa()` 这个函数（那是部分教程里的叫法）；KVM 明确不支持 52-bit PA（`kvm_pgtable.h:17-20`），因此也没有额外的 52-bit 拼装。
+
+### 4.3.3 三类 fault 对 KVM 分别意味着什么
+
+| 类型 | 现场 | KVM 的处置 | 去向 |
+|---|---|---|---|
+| Translation | 表项无效（绝大多数是"还没映射过"） | 走 `user_mem_abort()` 建映射（4.3.5） | 建好回 Guest 重试 |
+| Permission | 表项在但 S2AP/XN 不够 | 通常走 `kvm_pgtable_stage2_relax_perms()` 放宽（4.3.5 第 7 步）；读访问报 PERM 是 bug（`mmu.c:1749-1752` 报错） | 放宽回 Guest 重试 |
+| Access Flag | 表项在但 AF=0（硬件 AF 使能时） | `handle_access_fault()` 置 AF（4.3.6），**不进** `user_mem_abort()` | 置位回 Guest 重试 |
+
+FSC 的 **level 位**也很有用：`user_mem_abort()` 用它算出 `fault_granule = 1 << ARM64_HW_PGTABLE_LEVEL_SHIFT(fault_level)`（`mmu.c:1731-1732`）——permission fault 且块大小与 fault 级别吻合时可以直接 relax 整块。
+
+### 4.3.4 kvm_handle_guest_abort 逐段：从"物证"到"分流"
+
+定义在 `arch/arm64/kvm/mmu.c:2106`。逐段走：
+
+**① 提取物证**（`mmu.c:2122-2127`）：
+
+```c
+fault_status = kvm_vcpu_trap_get_fault_type(vcpu);      /* FSC 类型 4 位 */
+fault_ipa = is_pvm_mode() ? kvm_vcpu_get_hfar(vcpu)
+                          : kvm_vcpu_get_fault_ipa(vcpu);  /* IPA */
+is_iabt = kvm_vcpu_trap_is_iabt(vcpu);                  /* 数据/指令异常 */
+```
+
+**② HDBSS 快返**（`mmu.c:2129-2137`，OLK 特性）：`ESR_ELx_HDBSSF` 标记的 PERM fault 在进入 handler 前已被处理，直接返回。
+
+**③ IPA 越界检查**（`mmu.c:2139-2156`，仅 translation fault）：`fault_ipa` 超过 sanitized PARange → `kvm_inject_size_fault()`（`mmu.c:2142`）；落在 IPA 范围与 PARange 之间 → 把异常注入回 Guest（IABT 注 PABT、否则注 DABT，`mmu.c:2150-2153`）。
+
+**④ SEA（同步外部异常）分支**（`mmu.c:2157-2168`）：`kvm_vcpu_abt_issea()`（`kvm_emulate.h:558-577`）识别 RAS 类 FSC → `kvm_handle_guest_sea()`（`kvm_ras.h:17-24`，即 `apei_claim_sea()`）尝试让宿主 APEI 处理；处理不了则 `kvm_inject_vabt()` 注入 Guest。**这一步里 KVM 不建任何映射**——SEA 意味着硬件根本读不了那个地址（ECC 错误之类）。
+
+**⑤ FSC 白名单**（`mmu.c:2178-2188`）：只接受 FAULT / PERM / ACCESS 三类（PVM 额外接受 S1 size fault），其余打 `kvm_err` 返回 `-EFAULT`——这是"不该发生"的防御性检查。
+
+**⑥ 拿 SRCU 读锁**（`mmu.c:2190`）：memslot 列表受 SRCU（Sleepable RCU，可睡眠的 RCU 变体）保护，防止并发删除/移动内存槽时踩空。
+
+**⑦ 定位 memslot 与 HVA**（`mmu.c:2226-2229`）：
+
+```c
+gfn = kvm_gpa_from_fault(vcpu->kvm, ipa) >> PAGE_SHIFT;
+memslot = gfn_to_memslot(vcpu->kvm, gfn);               /* 注意：不是 kvm_vcpu_gfn_to_memslot */
+hva = gfn_to_hva_memslot_prot(memslot, gfn, &writable); /* IPA→HVA 线性换算 + 槽是否只读 */
+write_fault = kvm_is_write_fault(vcpu);
+```
+
+`kvm_is_write_fault()`（`kvm_emulate.h:583-617`）有个**微妙特例**：`S1PTW && PERM` → 视为写 fault（`kvm_emulate.h:598-601`）。为什么？Guest 页表走查（PTW）的访存在 S2 里必须是可写的——Guest 内核要靠写 AF/DBM 位维护自己的页表。S1PTW 访问报 PERM 说明 KVM 把 Guest 页表页映射成了只读，需要放宽。
+
+**⑧ IO / 错误 HVA 分流**（`mmu.c:2230-2273`）——判据 `kvm_is_error_hva(hva) || (write_fault && !writable)`：
+
+- 这表示 IPA **不在任何内存槽里**（Guest 访问了不存在的"物理内存"）或写了只读槽。此时按异常类型分别处理：
+  - IABT → `ret = -ENOEXEC`，最后注入 PABT 回 Guest（`mmu.c:2237-2240`、`2301-2305`）；
+  - S1PTW → 注入 DABT 回 Guest（`mmu.c:2242-2246`）；
+  - Guest 的 cache 维护指令（`kvm_vcpu_dabt_is_cm()`）→ 单步跳过（`kvm_incr_pc`，`mmu.c:2257-2262`）——CM 操作本来就允许无映射；
+  - 其余 → `io_mem_abort()`（`arch/arm64/kvm/mmio.c:169`）：把 IPA 补齐低 12 位（`ipa |= hfar & GENMASK(11,0)`，`mmu.c:2269-2270`）后走 MMIO 模拟（设备直通场景下的仿真路径，见系列设备直通笔记）。
+
+**⑨ Access Flag fault 单独处理**（`mmu.c:2290-2294`）：
+
+```c
+if (fault_status == ESR_ELx_FSC_ACCESS) {
+    handle_access_fault(vcpu, fault_ipa, result);
+    ret = 1;
+    goto out_unlock;
+}
+```
+
+见 4.3.6。
+
+**⑩ 主路径：调 user_mem_abort**（`mmu.c:2296-2300`）：
+
+```c
+ret = user_mem_abort(vcpu, fault_ipa, result, memslot, hva,
+                     fault_status, shadow_seq, walk_seq);
+if (ret == 0)
+    ret = 1;        /* 成功 → 返回 1 = 回 Guest 重试那条指令 */
+```
+
+### 4.3.5 user_mem_abort：从 IPA 到描述符的八步
+
+定义在 `arch/arm64/kvm/mmu.c:1693`，是本章最长的函数。按执行顺序拆成八步：
+
+#### 第 1 步：判定访问属性（`mmu.c:1725-1752`）
+
+```c
+fault_granule = 1UL << ARM64_HW_PGTABLE_LEVEL_SHIFT(fault_level); /* FSC 级别对应的粒度 */
+write_fault = kvm_is_write_fault(vcpu);
+exec_fault  = kvm_vcpu_trap_is_exec_fault(vcpu);  /* IABT 且非 S1PTW，kvm_emulate.h:538 */
+VM_BUG_ON(write_fault && exec_fault);
+if (fault_status == ESR_ELx_FSC_PERM && !write_fault && !exec_fault) {
+    kvm_err("Unexpected L2 read permission error\n");  /* 读访问不该 PERM */
+    return -EFAULT;
+}
+```
+
+既非写也非执行就是读——读 fault 没有独立布尔量。
+
+#### 第 2 步：备料——页表页内存缓存 topup（`mmu.c:1754-1770`）
+
+```c
+if (fault_status != ESR_ELx_FSC_PERM || (logging_active && write_fault)) {
+    ret = kvm_mmu_topup_memory_cache(memcache, cache_min_pages);
+    ...
+}
+```
+
+`memcache` 是 **per-vCPU** 的 `vcpu->arch.mmu_page_cache`（`mmu.c:1709`；`kvm_host.h:731`）。每个 vCPU 在进入 Guest 前就预先备好若干张清零页（`kvm_mmu_topup_memory_cache()`，`virt/kvm/kvm_main.c:459-462`，每次补到 `KVM_ARCH_NR_OBJS_PER_MEMORY_CACHE=40` 张，`kvm_types.h:5`），fault 时 `stage2_memcache_zalloc_page()`（`mmu.c:243-253`）从中取。**为什么要预取**：`user_mem_abort()` 全程持 `mmu_lock` 读锁且不能睡眠，页表页必须现成可用。预取数量下限 `cache_min_pages = kvm_stage2_levels(kvm) - 1`（`stage2_pgtable.h:31`）——最坏情况（首 fault）要从起始级一路建到末级，除入口级外每级一张表，正好 `级数-1` 张。PERM fault 只改已有叶子、无需新页表，跳过 topup（唯一例外：dirty logging 开启后的写 PERM 可能需要拆块建表）。
+
+#### 第 3 步：HVA → VMA → 页大小（`mmu.c:1775-1835`）
+
+```c
+mmap_read_lock(current->mm);            /* 宿主 mm 的锁，不是 kvm->mmu_lock */
+vma = vma_lookup(current->mm, hva);     /* 找不到 VMA → -EFAULT */
+...
+vma_shift = get_vma_page_shift(vma, hva);  /* mmu.c:1563-1591 */
+```
+
+`get_vma_page_shift()` 的规则：hugetlb VMA → 对应大页；`VM_PFNMAP`（设备映射）→ 按 HVA 与 `vm_pgoff` 的对齐给出 PUD/PMD/PAGE；普通 VMA → PAGE。之后三层强制页级的分支（PVM、dirty logging、realm 强制 `force_pte`，`mmu.c:1785-1797`），再走 PUD→PMD→PAGE 的降级 switch（`mmu.c:1801-1823`），每一级都用 `fault_supports_stage2_huge_mapping()`（`mmu.c:1442-1501`）复核：
+
+```c
+/* fault_supports_stage2_huge_mapping 的两个关键条件 */
+if ((gpa_start & (map_size - 1)) != (uaddr_start & (map_size - 1)))
+    return false;                 /* IPA 与 HVA 在大块内的偏移必须一致 */
+...
+return (hva & ~(map_size - 1)) >= uaddr_start &&
+       (hva & ~(map_size - 1)) + map_size <= uaddr_end;  /* 块完整落在槽内 */
+```
+
+"偏移一致"这条正是 4.2.6 块映射对齐条件的 memslot 层面表达。定了 `vma_pagesize` 后，把 `ipa` 按块大小对齐（`mmu.c:1826-1830`），取 `gfn`（`mmu.c:1832`），**释放 mmap 读锁**（之后不能再碰 VMA，`mmu.c:1848-1849`）。
+
+#### 第 4 步：IPA → HPA：GUP（Get User Pages）拿宿主物理页（`mmu.c:1848-1858`）
+
+```c
+mmu_seq = vcpu->kvm->mmu_invalidate_seq;   /* 先记下"世代"，后面校验 */
+mmap_read_unlock(current->mm);
+
+pfn = __gfn_to_pfn_memslot(memslot, gfn, false, false, NULL,
+                           write_fault, &writable, NULL);
+if (pfn == KVM_PFN_ERR_HWPOISON) { kvm_send_hwpoison_signal(hva, vma_shift); return 0; }
+if (is_error_noslot_pfn(pfn))    return -EFAULT;
+```
+
+调用链（`virt/kvm/kvm_main.c`）：`__gfn_to_pfn_memslot()`（`:3199-3229`，HVA 换算 + 只读槽检查）→ `hva_to_pfn()`（`:3148-3192`）：
+
+1. **快路径** `hva_to_pfn_fast()`（`:2961-2983`）：`get_user_page_fast_only()`（`:2973`）无锁拿已存在的页（只对**读**或"本来就可写"的场景）；
+2. **慢路径** `hva_to_pfn_slow()`（`:2989-3034`）：`get_user_pages_unlocked()`（`:3019`）——真正走宿主页表、触发宿主缺页、**把页 pin 住**（引用计数 +1）；
+3. **设备/重映射** `hva_to_pfn_remapped()`（`:3058-3138`）：`VM_IO | VM_PFNMAP` 区域用 `follow_pte()` + `fixup_user_fault()` 拿到 PFN，`kvm_try_get_pfn()` 加引用。
+
+**这一步的本质**：KVM 替 QEMU 进程把 HVA 对应的宿主物理页"订下来"（pin），保证 S2 映射建立后宿主不会把页换走。拿不到页（宿主的这个 HVA 本身就缺页且无法补，或超出 mm 边界）→ fault 失败。此后 `kvm_is_device_pfn()`（`mmu.c:238-241`，`!pfn_is_map_memory`）判定设备页，影响第 6 步的映射类型；dirty logging 期间的读 fault 强制 `writable=false`（`mmu.c:1871-1878`）——等 Guest 真正写的时候再走权限放宽路径置脏。**执行 fault 撞上设备页 = `-ENOEXEC`**（`mmu.c:1880-1881`），最后注入 PABT 回 Guest。
+
+#### 第 5 步：拿 mmu_lock 读锁 + 世代校验（`mmu.c:1895-1910`）
+
+```c
+retry_mmu_lock:
+    read_lock(&kvm->mmu_lock);
+    pgt = ... vcpu->arch.hw_mmu->pgt;
+    if (mmu_invalidate_retry(kvm, mmu_seq))
+        goto out_unlock;               /* 有 mmu_notifier 并发改动过 → 放弃 */
+```
+
+拿锁的**顺序**是"先 GUP 后 mmu_lock"（第 4 步在锁外）——GUP 可能睡眠，而 `mmu_lock` 是自旋锁。锁内用 `mmu_invalidate_retry()`（`kvm_host.h:2189-2210`）复核第 4 步记下的 `mmu_seq`：若期间发生过宿主页表失效（mmu_notifier），本轮获取的 pfn 已不可信，返回 `-EAGAIN` 让 Guest 重试（这是 mmu_notifier 与 fault 路径的握手协议，与 4.4.1 呼应）。
+
+#### 第 6 步：THP 升格（`mmu.c:1912-1926`）
+
+```c
+if (vma_pagesize == PAGE_SIZE && !(force_pte || device)) {
+    if (fault_status == ESR_ELx_FSC_PERM && fault_granule > PAGE_SIZE)
+        vma_pagesize = fault_granule;      /* PERM 且块够大 → 直接按块 relax */
+    else
+        vma_pagesize = transparent_hugepage_adjust(kvm, memslot, hva, &pfn, &ipa);
+    ...
+}
+```
+
+`transparent_hugepage_adjust()`（`mmu.c:1511-1556`）问三个问题：槽内 2MB 对齐成立？（`fault_supports_stage2_huge_mapping(..., PMD_SIZE)`）→ 宿主侧真有 2MB 大页？（`get_user_mapping_size()`，`mmu.c:876-920`，临时遍历宿主页表）→ 是则 `ipa &= PMD_MASK`、pfn 按 `PTRS_PER_PMD` 对齐并 `get_page()` 补引用，返回 PMD_SIZE。注意 6.6 只支持 **PMD（2MB）级** THP，没有 PUD 级（`get_vma_page_shift()` 的 PUD 分支只服务 hugetlb VMA）。
+
+#### 第 7 步：组装 prot 并动手（`mmu.c:1928-2032`）
+
+```c
+if (writable)                    prot |= KVM_PGTABLE_PROT_W;
+#ifdef CONFIG_ARM64_HDBSS
+if (kvm->enable_hdbss && logging_active)  prot |= KVM_PGTABLE_PROT_DBM;  /* 4.4.4 */
+#endif
+if (exec_fault)                  prot |= KVM_PGTABLE_PROT_X;
+if (device)      prot |= KVM_PGTABLE_PROT_DEVICE;    /* VFIO allow_any_uc 则 NORMAL_NC */
+else if (cpus_have_final_cap(ARM64_HAS_CACHE_DIC)) prot |= KVM_PGTABLE_PROT_X;
+                                                        /* 全平台 DIC：正常内存都可执行 */
+```
+
+然后分两条路（`mmu.c:2007-2022`）：
+
+```c
+/* 情况 A：权限放宽——PERM fault 且粒度与 fault 级别一致 */
+if (fault_status == ESR_ELx_FSC_PERM && vma_pagesize == fault_granule) {
+    ret = kvm_pgtable_stage2_relax_perms(pgt, map_addr, prot);   /* pgtable.c:1655 */
+} else
+    /* 情况 B：建映射——translation fault / 粒度变化 */
+    ret = kvm_pgtable_stage2_map(pgt, map_addr, vma_pagesize,
+                                 __pfn_to_phys(pfn), prot, memcache,
+                                 KVM_PGTABLE_WALK_HANDLE_FAULT |
+                                 KVM_PGTABLE_WALK_SHARED);
+```
+
+情况 A 的 `relax_perms`（`pgtable.c:1655-1706`）只改已有叶子的权限位（S2AP/XN/DBM），并做单 IPA 的 TLB 失效。典型场景：dirty logging 把页先映射成只读，Guest 一写就 PERM fault，KVM 把 S2AP 升成 RW 并置脏。情况 B 就是 4.2 的建映射引擎。两条路都带 `SHARED | HANDLE_FAULT`：读锁下与其他 fault 并发、冲突就 `-EAGAIN`。
+
+#### 第 8 步：收尾（`mmu.c:2048-2070`）
+
+```c
+/* Mark the page dirty only if the fault is handled successfully */
+if (writable && !ret) {
+    kvm_set_pfn_dirty(pfn);                    /* 转移 GUP 引用：页由 KVM 持有 */
+    mark_page_dirty_in_slot(kvm, memslot, gfn); /* 置脏页位图/dirty ring */
+}
+
+out_unlock:
+    read_unlock(&kvm->mmu_lock);
+out_release:
+    kvm_release_pfn_clean(pfn);                /* 读 fault 未置脏 → 归还 GUP 引用 */
+...
+    return ret != -EAGAIN ? ret : 0;           /* 冲突 → 当成功处理，回 Guest 重试 */
+```
+
+几个收尾点的语义：置脏的页**不**归还引用（KVM 持有，供后续迁移/跟踪）；未置脏（只读 fault）归还；`-EAGAIN` 被吞掉——页表被并发者改过，Guest 重新执行即可，下次 fault 会走到正确的路径。
+
+**执行 fault 的 icache 维护**：`user_mem_abort()` 自己不刷 icache，而是由 `stage2_map_walker_try_leaf()` 在安装可执行叶子**之前**调 `mm_ops->icache_inval_pou`（`pgtable.c:1120-1122`，实例 `invalidate_icache_guest_page()`，`mmu.c:333-338`）——先把即将被执行的物理内存的指令缓存失效，再让 Guest 取指。顺序不能反：先让 Guest 取指、后刷 icache，Guest 可能执行到陈旧的指令。
+
+### 4.3.6 Access Flag：硬件 AF 与"变年轻"
+
+ARM 的 AF 机制：描述符里有 AF 位，置 1 表示"这条映射被用过"。KVM 在 **VTCR_EL2 里使能硬件 AF**（`VTCR_EL2_HA`，`pgtable.c:659-674`，`CONFIG_ARM64_HW_AFDBM=y` 时无条件置位，Ampere AC03 勘误例外），但**建映射时仍软件置 AF=1**（`pgtable.c:765`）。于是流程是：
+
+```
+Guest 首次访问新映射 → AF=1，正常
+  ...（宿主内存回收子系统 kvm_age_gfn 清 AF，4.4.4 见）
+Guest 再次访问 → 硬件发现 AF=0 → Access Flag Fault → EL2
+  kvm_handle_guest_abort() 白名单放行（mmu.c:2178-2188）
+    handle_access_fault()                        mmu.c:2074-2093
+      kvm_pgtable_stage2_mkyoung()               pgtable.c:1590-1603
+        stage2_update_leaf_attrs(..., set AF, ...)  ← 共享遍历下 cmpxchg
+        dsb(ishst)
+      kvm_set_pfn_accessed(pfn)                  mmu.c:2092 ← 通知宿主页回收：这页刚被用过
+```
+
+注意两点：AF fault **不走** `user_mem_abort()`（不 GUP、不建映射——映射本来就在，只是变老了）；`kvm_set_pfn_accessed()` 把"年轻"状态回传给宿主 LRU，让宿主换页系统知道这个 Guest 页很活跃。这就是 KVM 与宿主内存回收（MGLRU/kswapd）协作的一环。
+
+### 4.3.7 小结与自测
+
+**小结**：4.3 是 KVM 内存虚拟化的"前台"——硬件把 S2 走查失败打包成 ESR/HPFAR 三件套交给 EL2，`kvm_handle_guest_abort()` 按 FSC 分类分流，`user_mem_abort()` 完成"IPA→memslot→HVA→VMA→pfn→描述符"的完整接力。整个过程的并发姿态是：GUP 在锁外、改页表在 `mmu_lock` 读锁内、冲突交给 Guest 重试。
+
+**自测**：
+1. Guest 读一个从未映射的 IPA 与写一个被写保护的 IPA，FSC 分别是多少？处理路径有何不同？
+2. 为什么 `user_mem_abort()` 要先 GUP 再拿 `mmu_lock`？反过来会怎样？
+3. `kvm_is_write_fault()` 里 S1PTW + PERM 特判为写的原因是什么？
+4. dirty logging 期间 Guest 写一个只读映射的页，KVM 经历了哪几步？（提示：PERM fault → relax_perms → 置脏）
+5. `-EAGAIN` 从 `kvm_pgtable_stage2_map()` 冒泡出来后，`user_mem_abort()` 为什么把它转成 0（成功）？
+
+## 4.4　Stage-2 映射删除和修改
+
+### 4.4.1 什么时候需要删除/修改：四个触发场景
+
+| 场景 | 触发者 | 动作 | 进入点 |
+|---|---|---|---|
+| **宿主页表变化**（CoW、swap、THP 拆分、内存回收…） | mmu_notifier | unmap + 刷 TLB | `kvm_mmu_notifier_invalidate_range_start()`（`kvm_main.c:818`）→ `kvm_unmap_gfn_range()`（`mmu.c:2311`） |
+| **内存槽删除/搬迁**（QEMU 热拔内存） | memslot 变更 | 整槽 unmap | `kvm_invalidate_memslot()`（`kvm_main.c:1984`）→ `kvm_arch_flush_shadow_memslot()`（`mmu.c:2659`） |
+| **开启脏页跟踪**（迁移开始） | memslot 变更 | 全部写保护（+ 拆大页） | `kvm_arch_commit_memory_region()`（`mmu.c:2562-2563`）→ `kvm_mmu_wp_memory_region()`（`mmu.c:1342`） |
+| **VM 销毁** | `kvm_destroy_vm()` | 整树释放 | `kvm_mmu_notifier_release()` → `kvm_free_stage2_pgd()`（`mmu.c:1122`） |
+
+第 1 种是"被动"的：宿主内存管理子系统（内核自己的页表世界）对 QEMU 进程的页表做了改动，必须同步让 S2 失效，否则 Guest 会继续通过陈旧映射访问旧物理页。完整宿主侧调用栈（三条：设备线程写 / Guest 首写 GUP / THP split）见笔记 [`kvm-arm64-vm-memory-cow-callstack.md`](../../../休眠唤醒/kvm-arm64-vm-memory-cow-callstack.md)，该笔记还实测了 unmap 尾部全 VMID TLB 广播的瓶颈。
+
+### 4.4.2 kvm_pgtable_stage2_unmap：逐叶拆除 + 延迟冲刷
+
+入口（`pgtable.c:1335-1350`）：
+
+```c
+int kvm_pgtable_stage2_unmap(struct kvm_pgtable *pgt, u64 addr, u64 size)
+{
+    struct kvm_pgtable_walker walker = {
+        .cb = stage2_unmap_walker,
+        .arg = pgt,
+        .flags = KVM_PGTABLE_WALK_LEAF | KVM_PGTABLE_WALK_TABLE_POST,
+    };
+    ret = kvm_pgtable_walk(pgt, addr, size, &walker);
+    if (stage2_unmap_defer_tlb_flush(pgt))
+        /* Perform the deferred TLB invalidations */
+        kvm_tlb_flush_vmid_range(pgt->mmu, addr, size);
+    return ret;
+}
+```
+
+与 map 不同：flags 里**没有 SHARED**——unmap 永远在 `mmu_lock` 写锁下执行（4.4.7），独占地改页表。回调 `stage2_unmap_one()`（`pgtable.c:1276-1327`）逐叶处理：
+
+1. **无效项**：`stage2_pte_is_counted()`（非 0，即带 owner/LOCKED 标记）才 `kvm_clear_pte()` + `put_page`；普通 0 项直接跳过。
+2. **表项**：先查 `page_count(childp) != 1` —— 这张子表还有别的引用者（共享场景）就**不拆**（`pgtable.c:1296-1299`），这是引用计数存在的意义之一。
+3. **可缓存叶子**且无 FWB：unmap 前要 dcache clean+invalidate（`pgtable.c:1318-1321`）——映射拆除后 KVM 不再保证维护这条内存的一致性。
+4. 真正清除在 `stage2_unmap_put_pte()`（`pgtable.c:965-995`）：`kvm_clear_pte()` 后，表项按 `__kvm_tlb_flush_vmid_ipa(mmu, addr, 0)`（无 TTL hint）、叶子按 `__kvm_tlb_flush_vmid_ipa(mmu, addr, level)` 逐条刷 TLB；最后 `put_page` 归还表页引用。
+5. **TABLE_POST**：子树全部清空后把子表页 `put_page` 释放（`pgtable.c:1326-1327`）——从叶子到根逐级"拆脚手架"。
+
+**延迟冲刷（defer）**：条件 `stage2_unmap_defer_tlb_flush()`（`pgtable.c:948-963`）= 硬件支持 TLB range 失效 **且** 有 FWB 且非 PVM。满足时第 4 步的逐条 TLBI 跳过，walk 结束后用一次 range 失效刷整个区间（入口函数的尾部）。不满足时宁可逐条刷——TLB 失效指令本身有开销，但"拆了不刷"会造成 Guest 命中陈旧条目（读到已换主的物理页），这是正确性红线。**注意顺序**：清 PTE 在前、TLBI 在后——若反过来，另一颗 CPU 的硬件可能在新 TLBI 之后又把旧翻译填回 TLB。
+
+### 4.4.3 stage2_apply_range：大范围操作的"分块 + 让锁"
+
+memslot 可能有数百 GB，一次性 unmap 会长时间霸占 `mmu_lock`（自旋锁！），把其他 vCPU 的 fault 全部饿死。`stage2_apply_range()`（`mmu.c:62-89`）解决这个问题：
+
+```c
+static int stage2_apply_range(struct kvm_s2_mmu *mmu, phys_addr_t addr,
+                              phys_addr_t end,
+                              int (*fn)(struct kvm_pgtable *, u64, u64),
+                              bool resched)
+{
+    do {
+        next = stage2_range_addr_end(addr, end);   /* 按块边界切：4K 页下 1GB 一片 */
+        ret = fn(pgt, addr, next - addr);          /* unmap / flush / wrprotect */
+        if (ret) break;
+        if (resched && next != end)
+            cond_resched_rwlock_write(&kvm->mmu_lock);  /* 需要时临时放锁、调度、再拿回 */
+    } while (addr = next, addr != end);
+}
+```
+
+分块边界 `kvm_granule_size(KVM_PGTABLE_MIN_BLOCK_LEVEL)`（4K 页 = 1GB、16K = 32MB、64K = 512MB，`mmu.c:46-53`）；`cond_resched_rwlock_write()`（`kernel/sched/core.c:7346-7362`）在 `rwlock_needbreak()` 或 `should_resched()` 时**短暂释放并重拿写锁**。三个使用者：`__unmap_stage2_range()`（`mmu.c:389`，fn=unmap）、`stage2_flush_memslot()`（`:409`，fn=cache flush）、`stage2_wp_range()`（`:1282`，fn=wrprotect）。
+
+### 4.4.4 权限修改：写保护 / 放宽 / 老化
+
+**写保护（dirty logging 的开局）**：`kvm_pgtable_stage2_wrprotect()`（`pgtable.c:1578-1588`）把叶子的 S2AP 从 RW 清成 RO——之后 Guest 的任何写都会 PERM fault，KVM 在 4.3.5 第 7 步"情况 A"里 relax 并置脏，从而**按页精确捕获写集合**（迁移的第一轮同步用）。配套地，`kvm_arch_commit_memory_region()` 在 memslot 带 `KVM_MEM_LOG_DIRTY_PAGES` 时还会 `kvm_mmu_split_memory_region()`（`mmu.c:2562-2563`）——把大块映射拆成页级（4.2.7 的 split），否则一个 2MB 块里 Guest 写 1 字节就要整个块置脏。
+
+**放宽**：`kvm_pgtable_stage2_relax_perms()`（`pgtable.c:1655-1706`），4.3.5 已述；它只做"增权"（加 R/W、清 XN），共享遍历 + cmpxchg，收尾单 IPA TLB 失效（`__kvm_tlb_flush_vmid_ipa_nsh`）。
+
+**老化（与宿主回收协作）**：`kvm_age_gfn()`（`mmu.c:2370-2389`）/ `kvm_test_age_gfn()`（`:2390-2407`）→ `kvm_pgtable_stage2_test_clear_young()`（`pgtable.c:1639-1653`）→ `stage2_age_walker()`（`:1610-1637`）清叶子的 AF 位并报告"是否年轻"。宿主回收器（MGLRU，多代 LRU 回收）用 `clear_flush_young`（`kvm_main.c:925-934`）探活：清 AF 后若 Guest 再访问，硬件 AF 机制产生 Access Flag Fault（4.3.6），KVM 把页"复活"并回传 accessed。注意 age_walker 自己**不刷 TLB**——注释明确由通用层的 clear_flush_young 负责（`pgtable.c:1630-1635`）。
+
+**DBM（HDBSS，OLK 特性）**：`CONFIG_ARM64_HDBSS` 下，dirty logging 期间 KVM 给叶子置 DBM 位（`mmu.c:1943-1946`，`kvm->enable_hdbss && logging_active`）。Dirty Bit Modifier 让**硬件**在 Guest 写时自动维护"脏"状态（写时硬件置位），Guest 的 PERM fault 变成无需 KVM 干预的硬件动作——大幅减少 dirty logging 的退出次数。开关经 `kvm_clear_hdbss()`（`arm.c:183`）/ `kvm_cap_arm_enable_hdbss()`（`arm.c:231`）控制 VTCR 的 HD/HDBSS 位。
+
+### 4.4.5 页表页释放：引用计数 + RCU
+
+页表页不能随手 `free`，有两道保险：
+
+1. **引用计数**：表页可能被多处引用（realm/owner 场景、split 的 unlinked 子树），`get_page/put_page` 回调维护计数，`stage2_unmap_one()` 只在 `page_count == 1` 时才拆表。
+2. **RCU 延迟释放**：共享遍历者（fault 路径，4.2.4）持 RCU 读锁在树里走，若被拆下的表立即 free，遍历者就会踩进已归还的内存。因此"脱离树的表"交给 `stage2_free_unlinked_table()`（`mmu.c:277-292`）：`call_rcu()` 安排回调，**等所有在途 RCU 读侧临界区结束后**才真正 `kvm_pgtable_stage2_free_unlinked()`（`pgtable.c:1970-1995`）释放子树。
+
+整树销毁 `kvm_pgtable_stage2_destroy()`（`pgtable.c:1955-1968`）以 `LEAF|TABLE_POST` 走 `stage2_free_walker()`（`:1939-1953`，put_page 逐叶、逐表），最后 `free_pages_exact(pgd, pgd_sz)`。VM 销毁链路：
+
+```
+kvm_destroy_vm()                        virt/kvm/kvm_main.c:1392
+  mmu_notifier_unregister()             kvm_main.c:1440
+    ops->release = kvm_mmu_notifier_release()   kvm_main.c:969-978
+      kvm_flush_shadow_all()            kvm_main.c:409-413
+        kvm_arch_flush_shadow_all()     arch/arm64/kvm/mmu.c:2648
+          kvm_uninit_stage2_mmu()       mmu.c:1039-1043
+            kvm_free_stage2_pgd()       mmu.c:1122-1161
+              ├─ write_lock(&kvm->mmu_lock)           :1127
+              ├─ 清 pgd_phys/pgt、free_percpu(...)     :1151-1153
+              └─ kvm_pgtable_stage2_destroy() + kfree(pgt)  :1157-1160
+```
+
+（非 PVM 的 `kvm_arch_destroy_vm()` 不再碰 S2——它已在上面的 notifier release 路径释放。）
+
+### 4.4.6 TLB 失效：为什么、怎么刷、以及 direct-TLBI
+
+#### 4.4.6.1 为什么 unmap 之后必须刷
+
+TLB 是页表的缓存，改页表不改 TLB。不刷的后果：Guest 继续用旧条目访问**已经换主的物理页**——数据错乱或信息泄漏。KVM 的规矩是 **先清 PTE、后 TLBI**（BBM 顺序，`stage2_unmap_put_pte()` 里 `kvm_clear_pte()` 在前）。TLBI 指令本身是"异步广播"：`__tlbi(vmalls12e1is)` 后必须 `dsb(ish)` 等待所有 PE 完成失效，再 `isb()` 保证当前 PE 后续上下文观测一致——少一个 barrier，其他 CPU 上仍可能命中陈旧条目。
+
+#### 4.4.6.2 OLK-6.6 基线的三条路径
+
+按"刷多少"从精到粗：
+
+```
+① 单 IPA（逐叶 unmap / 拆块时）    stage2_unmap_put_pte()  pgtable.c:965-995
+     kvm_call_hyp(__kvm_tlb_flush_vmid_ipa)   vhe/tlb.c:93-128
+       dsb(ishst); __tlb_switch_to_guest()  ← 切到目标 VMID（VHE：清 TGE + __load_stage2）
+       __tlbi_level(ipas2e1is, ipa>>12, level)  ← 单条 IPA，带 TTL hint（tlbflush.h:106-118）
+       dsb(ish); __tlbi(vmalle1is); dsb(ish); isb();  ← 补一条"本地全刷"防御
+       __tlb_switch_to_host()
+
+② Range（支持 TLBIRANGE 且 FWB 时的 defer）  kvm_tlb_flush_vmid_range()  pgtable.c:703-713
+     kvm_call_hyp(__kvm_tlb_flush_vmid_range)   vhe/tlb.c:167-202
+       __flush_s2_tlb_range_op(ipas2e1is, start, pages, stride, 0) + vmalle1is
+
+③ 全 VMID 广播（mmu_notifier 收尾等）   kvm_flush_remote_tlbs()  kvm_main.c:361-380
+     kvm_arch_flush_remote_tlbs()        mmu.c:174-178（基线）
+       kvm_call_hyp(__kvm_tlb_flush_vmid)   vhe/tlb.c:204-226
+         dsb(ishst); switch_to_guest;
+         __tlbi(vmalls12e1is)  ← ★ 所有 PE、该 VMID 全部条目
+         dsb(ish); isb(); switch_to_host
+```
+
+arm64 的 `kvm_arch_flush_remote_tlbs()` 基线上**不遍历 vCPU、不发 `KVM_REQ_TLB_FLUSH`**（返回 0，`kvm_main.c:376-378` 的请求补发不触发）——就是一次 hyp 调用广播。这正是 CoW 笔记实测的瓶颈点：沙箱 resume 后批量 CoW 引发的 unmap 风暴，每次都触发全系统 `vmalls12e1is` + `dsb(ish)` 等待（火焰图热点 `__tlb_switch_to_host`）。
+
+#### 4.4.6.3 direct-tlbi-v2 分支的改动（6 个 patch）
+
+本工作树在 OLK-6.6 之上叠加了 6 个 commit（`git log OLK-6.6..HEAD`），思路一句话概括：**把"在发起 CPU 上做全局广播"改成"每个 vCPU 在重新进入 Guest 时、在自己当前 CPU 上做本地（non-shareable）失效"**，从而把跨 CPU 的 `dsb(ish)` 等待从热路径上拿掉。
+
+| commit | 内容（关键符号与行号，HEAD 工作树） |
+|---|---|
+| `b41c8864c5a7` | **非共享失效原语**：`__kvm_tlb_flush_vmid_nsh` / `__kvm_tlb_flush_vmid_range_nsh`（`hyp/vhe/tlb.c:228-278`，仅 VHE）——`vmalls12e1`/`ipas2e1`/`vmalle1` 本地指令替代 `...is` 广播 |
+| `b44b350c8b72` | **记录 vCPU 最后跑过的 pCPU**：`vcpu->arch.last_ran_cpu`（`kvm_host.h:794`；load 时更新 `arm.c:1227`、put 时更新 `arm.c:1285`） |
+| `f5a97c875d86` | **定向失效基础设施**：新请求号 `KVM_REQ_DIRECT_TLBI`（`kvm_host.h:75-78`）、每 VM 粘滞开关 `kvm->arch.tlbi_directed`（`:285-292`）、每 vCPU pending 区间（`:796-801`）、新头文件 `asm/kvm_tlbi.h`（mark/take/request 一族）、Kconfig `CONFIG_KVM_ARM_DIRECT_TLBI`（`Kconfig:160-182`）、运行时开关 `direct_tlbi`（`arm.c:78-99`，仅 VHE）；vCPU **迁移到新 CPU 且开启定向**时在 load 闸门补一次本地全 VMID 失效（`arm.c:1222-1227`）；请求在 `check_vcpu_requests()` 里消费：`preempt_disable` 后本地 range/全 VMID 失效（`arm.c:1633-1647`） |
+| `7b9bcc33c02f` | **排除直通设备 VM**：`kvm->arch.has_vfio_devices`（`kvm_host.h:294-300`）+ `kvm_arch_start_assignment()`（`mmu.c:175-195`，粘滞置位并广播一次）；排除条件集中在 `kvm_tlbi_direct_enabled()`（`kvm_tlbi.h:48-57`）：非 VHE / pKVM / Realm / 海思 DVMBM 能力（`kvm_dvmbm_support`，`arm.c:76`）/ 有直通设备 / VMID 被 pin / 非 task 上下文 / 关中断——任一命中即回落广播 |
+| `613d4411a997` | **远端刷路由到请求机制**：`kvm_arch_flush_remote_tlbs()`（`mmu.c:203-217`）定向开启时改为 `kvm_tlbi_request_flush()`——置粘滞位 + `kvm_make_all_cpus_request(KVM_REQ_DIRECT_TLBI)`，vCPU 各自在下次 entry 前本地刷 |
+| `dc94520a00c3` | **共享 range 冲刷同样路由**：`kvm_tlb_flush_vmid_range()`（`pgtable.c:705-722`）定向开启时改发 `kvm_tlbi_request_flush_range()`（覆盖 unmap 的 defer 冲刷与拆块的 range 冲刷）；单 IPA 的 `__kvm_tlb_flush_vmid_ipa` 路径不变 |
+
+当前 `.config` 未开启 `CONFIG_KVM_ARM_DIRECT_TLBI`（`.config:819`），相关代码全部编译掉，因此本工作树的默认行为与 OLK-6.6 基线一致。直通设备 VM 被排除的原因：设备（SMMU）一侧的翻译语义与 vCPU 本地失效不匹配，保守起见保持广播（属设计权衡，非代码事实）。该特性的完整设计背景见 [`TLBID特性`](../../../TLBID特性/) 目录与沙箱实测笔记。
+
+### 4.4.7 并发修改保护：一张总表
+
+Stage-2 的并发模型是**一把 rwlock + 共享遍历协议**，没有 per-页表细粒度锁：
+
+- **`kvm->mmu_lock`**（arm64 定义 `KVM_HAVE_MMU_RWLOCK`，`kvm_host.h:83`；锁定义 `kvm_host.h:796-801`；宏 `KVM_MMU_LOCK` = 写锁，`virt/kvm/kvm_mm.h:14-20`）。**本树没有 `kvm_s2_mmu_read_lock()` 之类的函数**——锁挂在 `struct kvm` 上，一个 VM 一把。
+
+| 持锁姿态 | 参与者 | 页表操作 |
+|---|---|---|
+| **写锁** | mmu_notifier（`kvm_main.c:668`）、memslot 删除/脏页跟踪（`mmu.c:2665`/`:1342`）、VM 销毁（`mmu.c:1127`）、MMIO ioremap（`mmu.c:1242`） | unmap、wrprotect、split、destroy——独占、`WRITE_ONCE` |
+| **读锁** | fault 路径（`user_mem_abort` `mmu.c:1896`）、access fault（`mmu.c:2083`） | map、relax、mkyoung——`SHARED` 遍历、`cmpxchg` |
+
+- **共享遍历的三件套**（4.2.4 已详述）：RCU 读锁护住页表页不释放（配合 4.4.5 的 `call_rcu`）；PTE 写入用 `cmpxchg`（`stage2_try_set_pte()`，`pgtable.c:873-881`）；冲突以 `-EAGAIN` 上抛、Guest 重试（fault 路径的 `HANDLE_FAULT` 语义）。
+- **LOCKED 无效态**（`KVM_INVALID_PTE_LOCKED = BIT(10)`，`pgtable.c:79`）充当 BBM 的"施工围挡"：共享遍历者先把目标项 cmpxchg 成 LOCKED，别的遍历者看到 LOCKED 就退避（`stage2_try_break_pte()`，`pgtable.c:902-909`），独占者持有写锁保证永远撞不上 LOCKED。
+- **EL2 侧**不参与共享遍历：hyp 编译下 `KVM_PGTABLE_WALK_SHARED` 直接 `-EPERM`（`kvm_pgtable.h:312-322`），共享遍历只发生在 host 内核路径（`mmu.c:2022`、`pgtable.c:1598`、`:1701` 三处）。
+- **mmu_notifier 与 fault 的握手**：`kvm->mmu_invalidate_seq` 世代计数——fault 在 GUP 前采样（`mmu.c:1848`），拿读锁后复核（`mmu_invalidate_retry()`，`mmu.c:1897-1899`），不匹配就放弃重来。这保证"宿主页表正在失效"与"fault 正在建映射"不会交叉错乱。
+
+### 4.4.8 小结与自测
+
+**小结**：删除/修改与建立共用一套遍历引擎，但姿态相反——写锁独占、无 `-EAGAIN` 语义、清 PTE 后按需刷 TLB；大范围操作分块让锁；页表页靠引用计数 + RCU 安全回收；TLB 失效的粒度选择（单 IPA / range / 全 VMID 广播）是性能与正确性的平衡点，direct-tlbi 分支正在把广播推向"按 vCPU 定向"。
+
+**自测**：
+1. `stage2_unmap_one()` 遇到 `page_count(childp) != 1` 的表项为什么跳过不拆？
+2. "先清 PTE 后 TLBI"与"先 TLBI 后清 PTE"哪个正确？为什么？`dsb(ish)` 与 `isb()` 各起什么作用？
+3. mmu_notifier 的 invalidate_range_start 在什么锁下执行？fault 路径如何感知它正在发生？
+4. dirty logging 场景：为什么 wrprotect 之外还要 split？DBM（HDBSS）如何优化它？
+5. direct-tlbi 分支为什么必须排除直通设备 VM？`last_ran_cpu` 字段解决什么问题？
+
+---
+
+## 阶段验收：Guest 首次访存的完整调用链
+
+**场景设定**：默认配置（4K granule + 40-bit IPA → 3 级 S2，起始 L1，PGD 为 2 页拼接表，`MIN_BLOCK_LEVEL=1`），VM 刚创建（PGD 全零），Guest 第一次执行 `ldr x0, [x1]`，Stage-1 翻译成功，目标 **IPA = 0x4020_1000**（= 1GB + 2MB + 4KB）。约定：这一 IPA 在 S2 里的下标为 L1[1]、L2[1]、L3[1]（拼接表第 0 页）。
+
+```
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+【硬件阶段】Guest 执行 ldr
+  Stage-1 走查（Guest 页表）成功 → IPA = 0x4020_1000
+  Stage-2 走查：PGD 拼接页0 → L1[1] 表项 = 0（无效）
+    → Translation Fault @L1（FSC=0b000101）
+  → 异常进 EL2，硬件写寄存器：
+      ESR_EL2 = EC(0x24 DABT) | FSC(0x05) | WnR(0)     → vcpu->arch.fault.esr_el2
+      HPFAR_EL2 = 0x40201（IPA[47:12]）                 → vcpu->arch.fault.hpfar_el2
+  → EL2 向量入口保存 GPR（详见 arm64_kvm_guest_trap_path.md）
+    __guest_exit → kvm_arch_vcpu_ioctl_run() 主循环      arm.c:1799
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+【KVM 分发】handle_exit()                                 handle_exit.c:464
+  handle_trap_exceptions()                               :439
+    arm_exit_handlers[ESR_ELx_EC(0x24)] = kvm_handle_guest_abort   :368
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+【KVM 处理】kvm_handle_guest_abort()                      mmu.c:2106
+  ① fault_status = esr & 0x3C = 0x04（translation fault）  :2122
+     fault_ipa = (hpfar & ~0xf) << 8 = 0x4020_1000          :2124-2125
+     is_iabt = false                                        :2127
+  ② 非 SEA、FSC 白名单通过                                :2157-2188
+  ③ srcu_read_lock(&kvm->srcu)                             :2190
+  ④ gfn = 0x40201；gfn_to_memslot() 命中槽；               :2227
+     hva = 槽 userspace_addr + (0x4020_1000 - base_gpa)；writable = true
+     write_fault = false（WnR=0）                           :2229
+  ⑤ 非错误 HVA → user_mem_abort()                          :2296-2300
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+【KVM 建映射】user_mem_abort(vcpu, 0x4020_1000, memslot, hva, FAULT)
+                                                          mmu.c:1693
+  第1步  fault_granule = 1<<LEVEL_SHIFT(1) = 1GB          :1731-1732
+         写/执行均非 → 读 fault
+  第2步  kvm_mmu_topup_memory_cache(memcache, 2)          :1754-1770
+         （cache_min_pages = 级数-1 = 2，两页表页现成可用）
+  第3步  vma_lookup(hva) → 普通匿名 VMA；vma_shift = PAGE_SHIFT
+         （非 hugetlb/VM_PFNMAP/logging → 页级映射）       :1775-1835
+  第4步  mmu_seq 采样 → __gfn_to_pfn_memslot → hva_to_pfn  :1848-1858
+         → get_user_pages_unlocked() pin 宿主页（pfn = P，引用 +1）
+  第5步  read_lock(&kvm->mmu_lock)；mmu_invalidate_retry 通过  :1896-1899
+  第6步  无 THP（vma_pagesize 保持 4K）                    :1912-1926
+  第7步  prot = R|W；device=false → stage2_set_prot_attr:
+           S2AP=0b11, AF=1, XN=1, SH=IS, AttrIndx=Normal   :1940-1958
+         kvm_pgtable_stage2_map(pgt, 0x4020_1000, 4K,
+                                P<<12, prot, memcache,
+                                SHARED|HANDLE_FAULT)        :2018-2022
+         ┌─ kvm_pgtable_walk() 遍历（pgtable.c:339）：
+         │  L1[1]（level 1）：无效项
+         │    try_leaf：块映射允许（L1≥MIN_BLOCK_LEVEL），
+         │    但 0x4020_1000 非 1GB 对齐 → -E2BIG          pgtable.c:1071-1072
+         │    → zalloc_page(memcache) 取第 1 张表页        :1173
+         │    → break_pte → 装"L2 表"描述符               :1177-1188
+         │  L2[1]（level 2）：无效项
+         │    非 2MB 对齐 → -E2BIG
+         │    → zalloc_page(memcache) 取第 2 张表页
+         │    → 装"L3 表"描述符
+         │  L3[1]（level 3）：无效项
+         │    try_leaf：末级恒允许 → new = (P<<12)|属性|VALID
+         │    → break_pte → CMO（cacheable：dcache clean+inval） :1109-1122
+         │    → stage2_make_pte：smp_store_release 落 PTE   :936-946
+         │  dsb(ishst)                                     :1247
+         └─ 返回 0（本次共分配 2 张表 + 1 个页描述符）
+  第8步  writable && !ret → kvm_set_pfn_dirty + mark_page_dirty_in_slot
+                                                          :2051-2054
+         read_unlock(&kvm->mmu_lock)                       :2057
+         ret=0 → 转 ret=1                                  mmu.c:2296-2300
+  → 返回 1 = "回 Guest 重试"（handle_exit 约定，handle_exit.c:460-463）
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+【硬件阶段】Guest 重试 ldr
+  Stage-2 走查：L1[1]→L2[1]→L3[1] 全部有效 → 拼出 PA → 访存成功 ✓
+```
+
+**两次后续 fault 的对比**（检验是否真懂）：
+
+| 情形 | 走查现场 | KVM 动作 | 开销 |
+|---|---|---|---|
+| 再访问同一 2MB 区域的 IPA 0x4020_2000 | FSC=0x07（L3 translation fault） | L1/L2 已就绪，只装 1 个 L3 页描述符 | 0 张新表 |
+| 访问 2MB 对齐的 IPA 0x4020_0000 且宿主有 THP | FSC=0x06（L2 fault） | `transparent_hugepage_adjust` 升格 → L2 装 **2MB 块描述符** | 1 张 L2 表，1 条 TLB 覆盖 512 页 |
+| 访问 1GB 对齐的 IPA 且 1GB hugetlb | FSC=0x05（L1 fault） | PUD_SHIFT → L1 直接装 **1GB 块** | 0 张新表 |
+
+**验收清单**（对着能答出来即过关）：
+1. 第一次 fault 的 FSC level 为什么是 1 而不是 0 或 3？
+2. `cache_min_pages = 级数 - 1` 与本次分配 2 张表是什么关系？多分配一张会浪费什么、少一张会怎样？
+3. 本次映射里 S2AP 为什么是 RW 而不是 R（Guest 只是读）？
+4. 若第 4 步 GUP 与第 5 步拿锁之间发生了 mmu_notifier 失效，流程如何自愈？
+5. 反向推演：把这个 4K 映射 unmap 掉，会执行哪些 TLB 失效指令？（提示：4.4.2 + 4.4.6 基线路径）
+
+---
+
+## 参考资料与延伸阅读
+
+**本系列/本仓库笔记**：
+- [`arm64_kvm_guest_trap_path.md`](../../../KVM虚拟化/arm64_kvm_guest_trap_path.md)——异常向量入口与两级 handler 分发（4.3 的上游）
+- [`kvm-arm64-vm-memory-cow-callstack.md`](../../../休眠唤醒/kvm-arm64-vm-memory-cow-callstack.md)——mmu_notifier→S2 unmap 的三条实测调用栈与 `vmalls12e1is` 广播瓶颈（4.4 的动机）
+- [`arm64-cnp-feature.md`](../../../KVM虚拟化/arm64-cnp-feature.md)——CNP 与 TLB 条目共享、HCR_EL2.TTLB（0.3/4.4.6 的补充）
+- [`kvm_arch_init_vm_x86_vs_arm64.md`](../../../KVM虚拟化/kvm_arch_init_vm_x86_vs_arm64.md)——VM 创建外层流程（4.1.7 的上游）
+- [`TLBID特性/`](../../../TLBID特性/)——direct-TLBI 特性的设计与演进（4.4.6.3 的延伸）
+
+**硬件手册**：ARM Architecture Reference Manual 中 "Stage 2 translation"（S2 走查与拼接表）、"VTTBR_EL2 / VTCR_EL2"（寄存器字段）、"TLBI maintenance instructions"（失效指令与 barrier 语义）章节。
+
+**源码入口**（与导读一致）：
+- `arch/arm64/kvm/mmu.c`：`kvm_handle_guest_abort()` :2106、`user_mem_abort()` :1693、`stage2_apply_range()` :62
+- `arch/arm64/kvm/hyp/pgtable.c`：`kvm_pgtable_stage2_map()` :1217、`kvm_pgtable_stage2_unmap()` :1335、`kvm_get_vtcr()` :643
+- `arch/arm64/include/asm/kvm_mmu.h`：`kvm_get_vttbr()` :288、`__load_stage2()` :304
+- `arch/arm64/kvm/vmid.c`：`new_vmid()` :99、`kvm_arm_vmid_update()` :155
+
