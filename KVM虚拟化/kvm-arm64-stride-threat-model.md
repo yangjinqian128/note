@@ -2,7 +2,7 @@
 
 > **分析目标**：openEuler OLK-6.6（HEAD `5a6921970e86`）KVM/arm64 虚拟化架构——vCPU 执行环、内存虚拟化、中断虚拟化、设备虚拟化与 DMA 四大子系统。
 > **执行模式基准**：**VHE**——host 内核运行于 EL2，guest 运行于 EL1/EL0；`kvm_call_hyp()` 是 EL2 内的直接函数调用（非 HVC）；TLBI 走 `hyp/vhe/tlb.c` 路径。nVHE/PVM 属变体，仅标注差异不展开。
-> **分析方法**：绘制数据流图（含信任边界划分）→ STRIDE 威胁分析 → 风险评估 → 消减措施。全部结论基于本树源码取证（file:line）。
+> **分析方法**：绘制数据流图（含信任边界划分）→ STRIDE 威胁分析（按组件逐一分析）→ 风险评估 → 消减措施。全部结论基于本树源码取证（file:line）。
 > **标注约定**：**【F】** 源码事实；**【A】** 假设/推断；**【V】** OLK 厂商扩展（PVM、virtCCA/CCA、vTLBID、DVMBM、IPIV、HDBSS——多数在本树 `.config` 中关闭，但代码常驻）。
 
 ---
@@ -187,7 +187,7 @@ flowchart TD
 
 ## 3. STRIDE 威胁分析
 
-### 3.1 STRIDE 定义与 per-element 检查清单
+### 3.1 STRIDE 定义与 STRIDE-per-element 映射
 
 | 类别 | 含义 | 对应属性 |
 |---|---|---|
@@ -198,34 +198,65 @@ flowchart TD
 | D 拒绝服务 | 资源耗尽/畸形输入致崩溃 | 可用性 |
 | E 权限提升 | 越权操作/跨隔离边界 | 授权控制 |
 
-per-element 覆盖：外部实体 S ✓（伪造注入源 S1）；进程 S/T/R/I/D/E 全覆盖；数据存储 T/I/D（TLB 不完整 I1、ITS 表篡改 T1、LPI 无界 D3）；数据流 T/I/D（vring 篡改 T2、MMIO 回填信任 I3、TLBI 放大 D2）。共识别 **20 项威胁**。
+**STRIDE-per-element 映射表**（哪类组件重点查哪几类威胁）：
 
-### 3.2 威胁清单
+| DFD 元素 | S | T | R | I | D | E | 本模型落点 |
+|---|---|---|---|---|---|---|---|
+| 外部实体 | ✓ | | | | | | 作为攻击者发起（§3.2.1），元素级威胁落在其交互边界上 |
+| 处理过程 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | 9 项（§3.2.2） |
+| 数据存储 | | ✓ | | ✓ | | | 6 项（§3.2.3） |
+| 数据流 | | ✓ | | ✓ | ✓ | | 7 项（§3.2.4） |
 
-| ID | 元素 | 类别 | 威胁描述与攻击场景 | 前置条件 | 现有控制 | 验证状态 |
+基准映射**非绝对限制**：外部实体可发过量请求造成 DoS；数据流源身份未认证可产生伪造（S1 即属此类扩展）。共识别 **22 项威胁**，以下按组件逐一分析。
+
+### 3.2 按组件分析
+
+#### 3.2.1 外部实体（Guest / QEMU / 物理设备）
+
+外部实体是攻击的**发起方**而非被攻击点——威胁不落在元素本身，而落在它们与系统的交互边界上（数据流/被写入的存储）。三者的攻击能力已列于 §1.4；由它们发起的威胁分散在以下三节中，此处不单独列表。其中 S 类（身份伪造）完全由外部实体发起：见 S1。
+
+#### 3.2.2 处理过程（9 项）
+
+处理过程是 S/T/R/I/D/E 全覆盖的元素：既要防外部输入（S/T），自身也要不泄密（I）、不崩溃（D）、不被借手越权（E），并留下审计（R）。
+
+| ID | 所属进程 | 类别 | 威胁描述与攻击场景 | 前置条件 | 现有控制 | 验证状态 |
 |---|---|---|---|---|---|---|
-| S1 | 数据流⑦⑨ 中断注入 | S | 伪造注入源：任何持有 irqfd eventfd 的 host 进程可向 guest 注入中断——注入者身份仅由 fd 权限约束 | 获得 eventfd fd（fork/SCM_RIGHTS/被攻破的 QEMU 线程） | fd 权限模型、routing 由 VMM 配置、`vgic_valid_spi` 校验 | Mitigated（fd 权限模型） |
-| T1 | 存储：ITS/LPI 表 | T | guest 篡改自己 RAM 中的 DTE/CTE/ITT/命令队列/pending 表，KVM 解析这些表决定中断路由；构造畸形表可改变注入目标/触发回写 | guest 正常执行（无需逃逸） | `vgic_its_check_id/event_id`、target<online_vcpus、physical ID<2^16、可见 GFN 检查（**无只读检查**，vgic-its.c:1107-1191） | VM 内围栏 Mitigated；解析器健壮性 Under Investigation |
-| T2 | 数据流⑪ vhost vring | T | guest 构造 vring 描述符使 `translate_desc` 的 `addr+len-1` 回绕，绕过区间校验使 worker uaccess 越界 | 运行 vhost-net/vsock 的 VM | 描述符索引/嵌套/对齐校验（vhost.c:2662-2780）；**回绕无显式检查**（vhost.c:2507） | Under Investigation |
-| T3 | 数据流③ coalesced 配置 | T | VMM 误配（或利用缺校验）注册负/超大 coalesced zone：`__u32 size`→`int len` 无上界校验（coalesced_mmio.c:156-158），可能破坏 io bus 区间匹配 | VMM 调用 ioctl 的权限 | 安装路径 flags/对齐校验；size 上界**缺失** | Under Investigation |
-| T4 | 进程 PSCI | T | guest 经 CPU_ON 覆写另一 vCPU 的 reset PC/r0/be——VM 内篡改（设计允许） | guest 任意内核权限 | mp_state_lock；语义为 guest 内部事务 | Not Applicable（威胁级别） |
-| T5 | 进程 S2 walker | T | 并发（shared walker + BBM + RCU 延迟释放）若协议有误，可致页表结构损坏/释放后使用 | 复杂并发时序 | BBM LOCKED PTE、cmpxchg、RCU free、mmu_lock；**无形式化证明** | Under Investigation |
-| R1 | 进程 KVM 公共层 | R | memslot 变更、设备 attach 等安全敏感操作无内核审计日志，多租户管理面不可追溯 | 需要事后取证 | 无（kernel 侧）；VMM 侧日志 | Identified |
-| I1 | 存储：TLB/S2 | I | **核心不变量**：TLB 失效不完整 → 残留 S2 条目 → 本 VM 的 vCPU 用陈旧映射访问已回收/重分配的 host 页（可含他 VM 数据）→ 跨 VM 泄露 | 任一 unmap 路径漏刷 TLB（BBM/defer/迁移/回卷） | BBM 协议、`vmalls12e1is` 广播、`last_vcpu_ran` 本地刷、VMID 回卷全刷；arm64 无 request 兜底（**单点**） | Mitigated（设计级） |
-| I2 | 存储：FP/SVE 状态 | I | FP 寄存器跨上下文泄露（guest A 的 FP 数据残留在 guest B 上下文） | `fp_owner` 状态机错误/竞态 | `fp_owner` 三态机（kvm_host.h:555-568）、fpsimd.c 切换 | Mitigated |
-| I3 | 数据流② MMIO 回填 | I | KVM 信任 QEMU 回填的 `run->mmio.data`（不校验 len/is_write 一致性）——攻破 QEMU 者可向 guest 注入任意读回值（但 QEMU 本就掌控该 VM） | QEMU 被攻破 | VMM 信任模型；数据仅影响本 VM | Mitigated（信任模型内） |
-| I4 | 进程 sysreg 模拟 | I | `sys_reg_descs` 表项/trap 配置错误 → guest 读/写不应暴露的宿主可见状态 | 表项缺陷 | 未知编码→UNDEF（sys_regs.c:4055-4062）；表驱动；**未全表审计** | Under Investigation |
-| I5 | 进程 vhost worker | I | vhost worker `CLONE_VM` 共享 QEMU mm，guest 数据驱动的高权限 worker 若 uaccess 越界可读写 QEMU 进程任意内存 | vhost 使用 + 描述符/iotlb 校验缺陷 | iotlb/umem 区间校验、access_ok；与 T2 同源 | Under Investigation |
-| I6 | 存储：GICv4 | I | `pending_last` 无锁读（vgic.c:1145）→ 门铃/注入竞态致中断状态误报 | GICv4 直投启用（默认关） | 默认关闭；启用后依赖 ITS 驱动协议 | Under Investigation |
-| D1 | 数据流：ITS 命令 | D | guest 写 CWRITER 制造任意量命令流，处理无节流、错误静默忽略（vgic-its.c:1796-1812）→ host CPU/内存消耗 | guest 任意执行 | 无节流；每命令经 guest RAM 读（慢路径放大） | **Validated（暴露面）** |
-| D2 | 数据流④ TLBI | D | guest 内存搅动（THP split/缺页/migration）→ mmu_notifier → `vmalls12e1is` **全机广播**串行等待 → 跨租户 host 级 DoS 放大 | 多 VM 共存 + 内存压力 | 无（基线设计；direct-tlbi 系列的动机） | **Validated（暴露面）** |
-| D3 | 存储：LPI 列表 | D | ITS MAPI 高频创建 LPI（physical ID<2^16）→ `vgic_add_lpi` 无界内存增长 | guest 任意执行 | 2^16 上界 + pending 表 GPA 可见性 | Mitigated（有限上界） |
-| D4 | 存储：requests | D | 若某路径置了无消费者请求位（如 arm64 的 `KVM_REQ_TLB_FLUSH`），vCPU 永久退出循环——**当前不可达，回归风险** | 未来代码改动 | 当前 arm64 无 TLB request 生产点 | Mitigated（当前）；列为回归护栏 |
-| E1 | 进程 S2 map | E | guest 诱导 S2 映射越过 memslot 边界（映射非本 VM 页）→ 逃逸 | 缺页路径校验缺陷/memslot 竞态 | 分层校验（IPA 上界、memslot 查找、INVALID 协议、SRCU+seq）；**设计上已封，是最高价值不变量** | Mitigated（设计级） |
-| E2 | 进程 VFIO bridge | E | 同进程（mm 相同）内任意 VFIO fd 可 `KVM_DEV_VFIO_FILE_ADD` 挂到 VM——KVM 不校验 fd 所有权链 | 同 mm 线程持有他租户 VFIO fd | 同 mm 检查、group 单次打开、DMA owner claim、no-IOMMU 需 CAP_SYS_RAWIO | 信任假设内 Mitigated；多租户部署 Under Investigation |
-| E3 | 进程 SMCCC 厂商扩展 | E | guest 调用 HISI IPIV/PVTIMER/TIMER_EARLY_INJECT 等厂商功能号，参数直接进入 host 处理（hypercalls.c:450-491）——校验面未审计 | 对应 config 开启（本 .config 仅 IPIV 开） | SMCCC filter/firmware bitmap；厂商 handler 各自校验 | Under Investigation |
-| E4 | 进程 PVM（厂商） | E | guest kernel 运行在物理 EL0，其指令流/页表描述符直接进入 KVM 解析器（`kvm_pvm_read_guest_insn`、shadow S1 walk，mmu.c:2142-2174）——解析器缺陷=host 提权；自认无完整特权隔离（pvm.c:68-74） | PVM 模式启用 | shadow S1 权限投影、walk 校验；**未逐条审计** | Under Investigation（优先级最高待审） |
-| E5 | 数据流③ ioeventfd | E | guest MMIO 写命中 ioeventfd → eventfd → 触发 VMM 侧任意动作；若 VMM 把敏感动作绑到 ioeventfd，guest 获得写放大能力 | VMM 配置策略 | datamatch/长度/地址精确匹配；安全策略在 VMM | Mitigated（VMM 策略域） |
+| T4 | KVM/arm64（PSCI） | T | guest 经 CPU_ON 覆写另一 vCPU 的 reset PC/r0/be——VM 内篡改（设计允许） | guest 任意内核权限 | mp_state_lock；语义为 guest 内部事务 | Not Applicable（威胁级别） |
+| T5 | S2 页表 walker | T | 并发（shared walker + BBM + RCU 延迟释放）若协议有误，可致页表结构损坏/释放后使用 | 复杂并发时序 | BBM LOCKED PTE、cmpxchg、RCU free、mmu_lock；**无形式化证明** | Under Investigation |
+| R1 | KVM 公共层 | R | memslot 变更、设备 attach 等安全敏感操作无内核审计日志，多租户管理面不可追溯 | 需要事后取证 | 无（kernel 侧）；VMM 侧日志 | Identified |
+| I4 | KVM/arm64（sysreg 模拟） | I | `sys_reg_descs` 表项/trap 配置错误 → guest 读/写不应暴露的宿主可见状态 | 表项缺陷 | 未知编码→UNDEF（sys_regs.c:4055-4062）；表驱动；**未全表审计** | Under Investigation |
+| I5 | vhost worker | I | vhost worker `CLONE_VM` 共享 QEMU mm，guest 数据驱动的高权限 worker 若 uaccess 越界可读写 QEMU 进程任意内存 | vhost 使用 + 描述符/iotlb 校验缺陷 | iotlb/umem 区间校验、access_ok；与 T2 同源 | Under Investigation |
+| E1 | S2 缺页映射 | E | guest 诱导 S2 映射越过 memslot 边界（映射非本 VM 页）→ 逃逸 | 缺页路径校验缺陷/memslot 竞态 | 分层校验（IPA 上界、memslot 查找、INVALID 协议、SRCU+seq）；**设计上已封，是最高价值不变量** | Mitigated（设计级） |
+| E2 | KVM-VFIO bridge | E | 同进程（mm 相同）内任意 VFIO fd 可 `KVM_DEV_VFIO_FILE_ADD` 挂到 VM——KVM 不校验 fd 所有权链 | 同 mm 线程持有他租户 VFIO fd | 同 mm 检查、group 单次打开、DMA owner claim、no-IOMMU 需 CAP_SYS_RAWIO | 信任假设内 Mitigated；多租户部署 Under Investigation |
+| E3 | SMCCC 厂商扩展 | E | guest 调用 HISI IPIV/PVTIMER/TIMER_EARLY_INJECT 等厂商功能号，参数直接进入 host 处理（hypercalls.c:450-491）——校验面未审计 | 对应 config 开启（本 .config 仅 IPIV 开） | SMCCC filter/firmware bitmap；厂商 handler 各自校验 | Under Investigation |
+| E4 | PVM（厂商） | E | guest kernel 运行在物理 EL0，其指令流/页表描述符直接进入 KVM 解析器（`kvm_pvm_read_guest_insn`、shadow S1 walk，mmu.c:2142-2174）——解析器缺陷=host 提权；自认无完整特权隔离（pvm.c:68-74） | PVM 模式启用 | shadow S1 权限投影、walk 校验；**未逐条审计** | Under Investigation（优先级最高待审） |
+
+#### 3.2.3 数据存储（6 项）
+
+数据存储只查 T（被篡改）与 I（被读取）两类——存储自己不会伪造身份或越权，但可被容量耗尽（D 扩展）。
+
+| ID | 存储 | 类别 | 威胁描述与攻击场景 | 前置条件 | 现有控制 | 验证状态 |
+|---|---|---|---|---|---|---|
+| T1 | ITS/LPI 表（guest RAM） | T | guest 篡改自己 RAM 中的 DTE/CTE/ITT/命令队列/pending 表，KVM 解析这些表决定中断路由；构造畸形表可改变注入目标/触发回写 | guest 正常执行（无需逃逸） | `vgic_its_check_id/event_id`、target<online_vcpus、physical ID<2^16、可见 GFN 检查（**无只读检查**，vgic-its.c:1107-1191） | VM 内围栏 Mitigated；解析器健壮性 Under Investigation |
+| I1 | TLB / Stage-2 页表 | I | **核心不变量**：TLB 失效不完整 → 残留 S2 条目 → 本 VM 的 vCPU 用陈旧映射访问已回收/重分配的 host 页（可含他 VM 数据）→ 跨 VM 泄露 | 任一 unmap 路径漏刷 TLB（BBM/defer/迁移/回卷） | BBM 协议、`vmalls12e1is` 广播、`last_vcpu_ran` 本地刷、VMID 回卷全刷；arm64 无 request 兜底（**单点**） | Mitigated（设计级） |
+| I2 | FP/SVE 状态 | I | FP 寄存器跨上下文泄露（guest A 的 FP 数据残留在 guest B 上下文） | `fp_owner` 状态机错误/竞态 | `fp_owner` 三态机（kvm_host.h:555-568）、fpsimd.c 切换 | Mitigated |
+| I6 | GICv4 状态 | I | `pending_last` 无锁读（vgic.c:1145）→ 门铃/注入竞态致中断状态误报 | GICv4 直投启用（默认关） | 默认关闭；启用后依赖 ITS 驱动协议 | Under Investigation |
+| D3 | LPI 列表 | D | ITS MAPI 高频创建 LPI（physical ID<2^16）→ `vgic_add_lpi` 无界内存增长 | guest 任意执行 | 2^16 上界 + pending 表 GPA 可见性 | Mitigated（有限上界） |
+| D4 | vcpu->requests | D | 若某路径置了无消费者请求位（如 arm64 的 `KVM_REQ_TLB_FLUSH`），vCPU 永久退出循环——**当前不可达，回归风险** | 未来代码改动 | 当前 arm64 无 TLB request 生产点 | Mitigated（当前）；列为回归护栏 |
+
+#### 3.2.4 数据流（7 项）
+
+数据流查 T（途中被篡改）、I（途中被窃听/泄露）、D（流被洪水淹没/放大）——另当数据流源身份未经认证时，产生 S 类扩展（S1）。
+
+| ID | 数据流 | 类别 | 威胁描述与攻击场景 | 前置条件 | 现有控制 | 验证状态 |
+|---|---|---|---|---|---|---|
+| S1 | ⑦⑨ 中断注入流 | S | 伪造注入源：任何持有 irqfd eventfd 的 host 进程可向 guest 注入中断——注入者身份仅由 fd 权限约束 | 获得 eventfd fd（fork/SCM_RIGHTS/被攻破的 QEMU 线程） | fd 权限模型、routing 由 VMM 配置、`vgic_valid_spi` 校验 | Mitigated（fd 权限模型） |
+| T2 | ⑪ vhost vring | T | guest 构造 vring 描述符使 `translate_desc` 的 `addr+len-1` 回绕，绕过区间校验使 worker uaccess 越界 | 运行 vhost-net/vsock 的 VM | 描述符索引/嵌套/对齐校验（vhost.c:2662-2780）；**回绕无显式检查**（vhost.c:2507） | Under Investigation |
+| T3 | ③ coalesced 配置流 | T | VMM 误配（或利用缺校验）注册负/超大 coalesced zone：`__u32 size`→`int len` 无上界校验（coalesced_mmio.c:156-158），可能破坏 io bus 区间匹配 | VMM 调用 ioctl 的权限 | 安装路径 flags/对齐校验；size 上界**缺失** | Under Investigation |
+| I3 | ② MMIO 回填流 | I | KVM 信任 QEMU 回填的 `run->mmio.data`（不校验 len/is_write 一致性）——攻破 QEMU 者可向 guest 注入任意读回值（但 QEMU 本就掌控该 VM） | QEMU 被攻破 | VMM 信任模型；数据仅影响本 VM | Mitigated（信任模型内） |
+| D1 | ITS 命令流 | D | guest 写 CWRITER 制造任意量命令流，处理无节流、错误静默忽略（vgic-its.c:1796-1812）→ host CPU/内存消耗 | guest 任意执行 | 无节流；每命令经 guest RAM 读（慢路径放大） | **Validated（暴露面）** |
+| D2 | ④ TLBI 流 | D | guest 内存搅动（THP split/缺页/migration）→ mmu_notifier → `vmalls12e1is` **全机广播**串行等待 → 跨租户 host 级 DoS 放大 | 多 VM 共存 + 内存压力 | 无（基线设计；direct-tlbi 系列的动机） | **Validated（暴露面）** |
+| E5 | ③ ioeventfd 写放大 | E | guest MMIO 写命中 ioeventfd → eventfd → 触发 VMM 侧任意动作；若 VMM 把敏感动作绑到 ioeventfd，guest 获得写放大能力 | VMM 配置策略 | datamatch/长度/地址精确匹配；安全策略在 VMM | Mitigated（VMM 策略域） |
 
 ### 3.3 代表性攻击场景
 
