@@ -88,7 +88,6 @@ flowchart TD
 
     subgraph DOM_USER[Host EL0 用户态（VMM，可信但可能被攻破）]
         QEMU
-        RAM
     end
 
     subgraph DOM_KERN[Host EL2 内核（KVM，可信）]
@@ -105,10 +104,14 @@ flowchart TD
         S2
         VCPU
         VGICST
-        ITSTBL
         IOBUS
         VHOSTIOTLB
         SMMUPGT
+    end
+
+    subgraph DOM_GUESTRAM[交叉地带：Guest RAM（内容 guest 控制；物理在 QEMU mm；KVM 经 memslot HVA 访问——TB5）]
+        RAM
+        ITSTBL
     end
 
     subgraph DOM_HW[硬件域（受控硬件 + 不可信设备）]
@@ -120,6 +123,8 @@ flowchart TD
     %% ===== 数据流（命名，与后文一一对应）=====
     Guest -->|"陷出流：S2 缺页/MMIO/HVC/SMC/WFx"| HYP
     Guest -.->|"PVM 陷出流（无 S2，shadow S1）【V】"| PVM
+    Guest -.->|"直接读写（内容所有权）"| RAM
+    Guest -.->|"直接写（BASER/CBASER/PENDBASER 指向的表内容）"| ITSTBL
     HYP -->|"未处理退出（ESR/FAR）"| KVMARM
     KVMARM -->|"退出回报流：KVM_EXIT_MMIO/NISV/HYPERCALL/SYSTEM_EVENT"| QEMU
     QEMU -->|"配置流：KVM_RUN/memslot/ioeventfd/irqfd/coalesced 注册"| KVM
