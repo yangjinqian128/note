@@ -1,9 +1,10 @@
 # KVM/arm64 虚拟化架构低层次 STRIDE 威胁建模报告（VHE 模式）
 
-> **分析目标**：openEuler OLK-6.6（HEAD `5a6921970e86`）KVM/arm64 虚拟化架构——vCPU 执行环、内存虚拟化、中断虚拟化、设备虚拟化与 DMA 四大子系统。
+> **分析目标**：openEuler OLK-6.6（HEAD `5a6921970e86`）KVM/arm64 虚拟化架构——vCPU 运行循环与陷出处理、内存虚拟化、中断虚拟化、设备虚拟化与 DMA 四大子系统。
 > **执行模式基准**：**VHE**——host 内核运行于 EL2，guest 运行于 EL1/EL0；`kvm_call_hyp()` 是 EL2 内的直接函数调用（非 HVC）；TLBI 走 `hyp/vhe/tlb.c` 路径。nVHE/PVM 属变体，仅标注差异不展开。
 > **分析方法**：绘制数据流图（含信任边界划分）→ STRIDE 威胁分析（按图内组件逐一分析）→ 风险评估 → 消减措施。全部结论基于本树源码取证（file:line）。
 > **标注约定**：**【F】** 源码事实；**【A】** 假设/推断；**【V】** OLK 厂商扩展（PVM、virtCCA/CCA、vTLBID、DVMBM、IPIV、HDBSS——多数在本树 `.config` 中关闭，但代码常驻）。
+> **术语约定**：图中元素名为全文统一引用的名称，与上游/官方术语的对应关系及各元素职责见 §2.3。"KVM/arm64 运行循环与陷出处理"对应上游 vCPU run loop + exit handling；"公共层"对应 generic KVM（笔记自定义中文名）；hyp、vhost、VFIO、vGIC 等为官方术语。
 
 ---
 
@@ -15,7 +16,7 @@ VHE（Virtualization Host Extensions）下：**host 内核运行于 EL2**，EL2 
 
 四个虚拟化子系统的职责分工：
 
-**vCPU 执行环**【F】`kvm_vcpu_ioctl`(kvm_main.c:4654) → `kvm_arch_vcpu_ioctl_run`(arm.c:1743)：关抢占/中断 → `smp_store_mb(mode, IN_GUEST_MODE)`(arm.c:1826) → `kvm_call_hyp_ret(__kvm_vcpu_run)`（VHE 下直接调用 `__kvm_vcpu_run_vhe`，vhe/switch.c:444）→ 装 VTTBR/Stage-2/trap → eret 进 guest → 陷出后 EL2 内 `fixup_guest_exit` 先处理 → 未处理则 `handle_exit`(handle_exit.c:464) 按 ESR_ELx_EC 查 `arm_exit_handlers[]`(handle_exit.c:348-377)。**请求机制**：`vcpu->requests` 无锁位图 + `smp_wmb`/`test+clear+smp_mb__after_atomic`；`vcpu->mode` 三态 OUTSIDE/IN/EXITING 是 WAIT 类请求的同步判据（kvm_host.h:568-577 的 cmpxchg IN→EXITING 有副作用）。**关键事实**：arm64 不用 `KVM_REQ_TLB_FLUSH`——`kvm_flush_remote_tlbs` 走 arch 钩子直接调 `__kvm_tlb_flush_vmid` 发 `vmalls12e1is` 广播（mmu.c:174-178, vhe/tlb.c:204-226），check_vcpu_requests 无 TLB 消费项【F】。
+**vCPU 运行循环与陷出处理**【F】`kvm_vcpu_ioctl`(kvm_main.c:4654) → `kvm_arch_vcpu_ioctl_run`(arm.c:1743)：关抢占/中断 → `smp_store_mb(mode, IN_GUEST_MODE)`(arm.c:1826) → `kvm_call_hyp_ret(__kvm_vcpu_run)`（VHE 下直接调用 `__kvm_vcpu_run_vhe`，vhe/switch.c:444）→ 装 VTTBR/Stage-2/trap → eret 进 guest → 陷出后 EL2 内 `fixup_guest_exit` 先处理 → 未处理则 `handle_exit`(handle_exit.c:464) 按 ESR_ELx_EC 查 `arm_exit_handlers[]`(handle_exit.c:348-377)。**请求机制**：`vcpu->requests` 无锁位图 + `smp_wmb`/`test+clear+smp_mb__after_atomic`；`vcpu->mode` 三态 OUTSIDE/IN/EXITING 是 WAIT 类请求的同步判据（kvm_host.h:568-577 的 cmpxchg IN→EXITING 有副作用）。**关键事实**：arm64 不用 `KVM_REQ_TLB_FLUSH`——`kvm_flush_remote_tlbs` 走 arch 钩子直接调 `__kvm_tlb_flush_vmid` 发 `vmalls12e1is` 广播（mmu.c:174-178, vhe/tlb.c:204-226），check_vcpu_requests 无 TLB 消费项【F】。
 
 **内存虚拟化**【F】memslot 校验（对齐/access_ok/重叠/IPA 上界，kvm_main.c:2162-2201 + mmu.c:2526-2547）→ S2 缺页 `kvm_handle_guest_abort`(mmu.c:2056)：FSC 白名单 + IPA 边界 → SRCU 下查 memslot → `user_mem_abort`(mmu.c:1643)：VMA 查询 + **mmu_lock 之外 GUP** + mmu_seq 检查点 + 读锁下 `stage2_map`。**核心安全契约**：S2 PTE 不持页引用；宿主回收/迁移/THP split 靠 mmu_notifier 先清 S2+TLBI，fault 侧用 `mmu_invalidate_seq` 检测过期 GUP 结果（kvm_main.c:818-892, mmu.c:1790-1853）【F】。页表走 BBM 协议（`KVM_INVALID_PTE_LOCKED` + cmpxchg shared walker + RCU 延迟释放子表）。
 
@@ -58,7 +59,7 @@ flowchart TD
 
     %% ===== 处理过程（圆角矩形）=====
     KVM(KVM 公共层<br/>ioctl/memslot/io bus/irqfd/ioeventfd/mmu_notifier)
-    KVMARM(KVM/arm64 执行环<br/>run loop/陷出分派/hypercall/PSCI/sysreg/S2 缺页)
+    KVMARM(KVM/arm64 运行循环与陷出处理<br/>run loop/陷出分派/hypercall/PSCI/sysreg/S2 缺页)
     VGICPROC(vGIC/ITS 模拟<br/>vgic.c/vgic-its.c/vgic-mmio)
     HYP(EL2 hyp 代码<br/>世界切换/TLBI/页表 walker/LR 切换)
     PVM(PVM 软件模拟【V】<br/>shadow S1/指令解码)
@@ -156,34 +157,66 @@ flowchart TD
 
 > 注：硬件 GIC/ITS、SMMU、MMU 的处理语义已并入 `GICHW`/`VFIO`/`TLB` 元素；LR 装载经 `HYP`（EL2 硬件寄存器）作用于硬件 vGIC。VHE 下所有流程发生在 EL2 内或 EL2↔硬件之间，不存在 EL1↔EL2 边界。
 
-### 2.3 数据流清单
+### 2.3 图中各元素的职责说明与术语对照
+
+**处理过程**：
+
+| 图中元素 | 对应代码 | 职责 | 上游/官方叫法 |
+|---|---|---|---|
+| KVM 公共层 | `virt/kvm/`（kvm_main.c、eventfd.c、irqchip.c、coalesced_mmio.c、dirty_ring.c） | 架构无关的 KVM 核心：ioctl 入口与参数校验、memslot 生命周期、kvm_io_bus 路由、irqfd/ioeventfd、GSI 中断路由、mmu_notifier 回调注册、dirty log | "generic KVM"（通用 KVM 层）——"公共层"是本笔记的中文意译 |
+| KVM/arm64 运行循环与陷出处理 | `arch/arm64/kvm/` 中除 `hyp/`、`vgic/`、`pvm/` 外的代码：arm.c 主循环、handle_exit.c、sys_regs.c、psci.c、hypercalls.c、mmio.c、mmu.c 缺页路径 | vCPU 运行主循环（`kvm_arch_vcpu_ioctl_run`，arm.c:1743）+ 陷出分派（`handle_exit` + `arm_exit_handlers[]`，handle_exit.c:348-513）+ 分派表各 handler 的实现（sysreg/S2 缺页/MMIO/PSCI/SMCCC/WFx 等） | 上游无统称，常称 "vCPU run loop"（主循环）+ "exit handling / trap dispatch"（陷出处理），本笔记合称"运行循环与陷出处理" |
+| vGIC/ITS 模拟 | `arch/arm64/kvm/vgic/`（vgic.c、vgic-v3.c、vgic-mmio*.c、vgic-its.c） | 软件实现 GICv3 中断状态机（pending/active/优先级/路由）与 ITS 表/命令语义（DTE/CTE/ITT/LPI 注入） | "vGIC"（virtual GIC），官方术语 |
+| EL2 hyp 代码 | `arch/arm64/kvm/hyp/`（VHE 下：vhe/switch.c、vhe/tlb.c、hyp/entry.S、hyp/pgtable.c、hyp/vgic-v3-sr.c；nVHE 下另有 hyp/nvhe/ 全套独立程序） | 世界切换临界区（进出 guest 的上下文保存恢复）、TLBI 原语、S2 页表 walker、LR/APR/VMCR 切换、陷出第一落点过滤（`fixup_guest_exit`，能处理的就地处理并重入 guest） | "hyp code"，**官方术语**（hyp = hypervisor 缩写，内核源码目录即此名） |
+| PVM 软件模拟【V】 | `arch/arm64/kvm/pvm/`（pvm.c、pvm/mmu.c、pvm/exception.c 等） | OLK 厂商模式（`kvm-arm.mode=pvm`）：guest kernel 跑在物理 EL0、无 Stage-2，KVM 以影子 stage-1 + 软件逐条指令解码模拟 TLBI/AT/DC/sysreg 等 | OLK 特性名 "PVM"（与 pKVM 的 protected VM 无关） |
+| vhost 内核线程 | `drivers/vhost/`（vhost.c、net.c、vsock.c、scsi.c）+ `kernel/vhost_task.c` | 内核侧 virtio 后端：以 `vhost_task` 线程（`CLONE_VM` 共享 QEMU mm）处理 vring 描述符，用自有 iotlb/umem 做 GPA→HVA 翻译，与 KVM 仅经 eventfd 耦合 | "vhost"，官方术语 |
+| KVM-VFIO 桥接 | `virt/kvm/vfio.c` | 维护 VM 关联的 VFIO fd 链表、coherency 标志、设备 assign 通知（arm64 上 `kvm_arch_start/end_assignment` 为空实现） | 上游称 "KVM-VFIO device" |
+| VFIO/IOMMU/SMMU 驱动 | `drivers/vfio/` + `drivers/iommu/`（arm-smmu-v3 等） | 设备直通：DMA 映射建立/撤销（IOVA→PA）、页 pin/unpin（FOLL_LONGTERM，unmap 先于 unpin）、SMMU 页表（STE/CD）管理 | "VFIO / SMMUv3 driver"，官方术语 |
+| Host MM | `mm/` 核心 + mmu_notifier 机制 | 宿主内存回收、迁移、THP split 前经 mmu_notifier 通知 KVM 撤销 S2 映射并失效 TLB（kvm_main.c:818-867 的 range start/end） | "host MM"（宿主内存管理子系统） |
+| GIC/ITS/定时器（硬件） | 硬件本身（驱动在 `drivers/irqchip/`：irq-gic-v3.c、irq-gic-v3-its.c） | 物理中断分发、ITS 门铃→LPI 翻译、GICv4 直投（VLPI/vPE/doorbell）、arch timer 到期信号 | GICv3/GICv4/ITS/arch timer，架构官方名 |
+
+**数据存储**：
+
+| 图中元素 | 实际内容 | 关键性质 |
+|---|---|---|
+| memslots | `struct kvm_memory_slot` 数组（kvm_host.h:601-625） | GPA↔HVA 映射+flags；双缓冲+RCU 切换；S2 PTE 只存 PA 不持页引用 |
+| Stage-2 页表 | `kvm_pgtable`（hyp/pgtable.c）+ VMID 分配器（vmid.c） | 硬件 walker 使用的页表；BBM 协议维护；VMID 回卷需全刷 |
+| 硬件 TLB | CPU 内缓存 S2 翻译的硬件结构 | 按 VMID 打标隔离；失效靠 TLBI 广播 |
+| vcpu 状态 | `struct kvm_vcpu`（mode/requests/arch.ctxt/fault/mp_state/FP 归属） | mode/requests 为无锁协议（smp_mb/cmpxchg） |
+| vgic 中断状态 | `struct vgic_irq`/AP list/LPI 列表/GICv4 vPE（include/kvm/arm_vgic.h） | 软件状态机在 EL1；LR 只做世界切换时的影子 |
+| ITS/LPI 表 | guest RAM 中的 DTE/CTE/ITT/命令队列/LPI config+pending 表 | **guest 可直接写**；KVM 经 memslot HVA 读写 |
+| Guest RAM | QEMU 进程地址空间页面 | 归属 host EL0 用户态；guest 内容填充 |
+| kvm_io_bus 路由 | KVM MMIO 设备路由表 | 内核内设备（vGIC/ITS）优先、ioeventfd/coalesced 匹配 |
+| vhost iotlb/umem | vhost 自己的 GPA→HVA 区间表 | 独立于 KVM memslot 的另一套翻译 |
+| SMMU 页表 + VFIO pinned 页 | STE/CD、IOVA→PA 映射、VFIO type1 pin 的页 | 与 KVM S2 是独立失效域，无内核内通知链路 |
+
+### 2.4 数据流清单
 
 | 数据流（图内名称） | 源→目标 | 数据类型 | 接口 | guest 可控? | 校验 | 跨信任边界 |
 |---|---|---|---|---|---|---|
 | 陷出流 | Guest→EL2 hyp 代码 | ESR/FAR/HPFAR/访问类型 | 硬件陷出 | 部分（指令/IPA 触发，长度由 SAS 限 1/2/4/8） | FSC 白名单、IPA 上界、memslot 查找 | Guest↔Host EL2 |
 | PVM 陷出流【V】 | Guest→PVM 软件模拟 | 指令流/shadow S1 描述符 | 物理 EL0 陷出 | 是（指令流） | shadow walk 校验（未审计） | Guest↔Host |
-| 退出回报流 | KVM/arm64 执行环→QEMU | MMIO 地址/len/data、NISV ESR、hypercall 参数、PSCI 事件 | kvm_run 共享页 | 是（地址/数据/功能号） | KVM 侧有限校验，QEMU 需重验 | 内核↔用户态 |
+| 退出回报流 | KVM/arm64 运行循环与陷出处理→QEMU | MMIO 地址/len/data、NISV ESR、hypercall 参数、PSCI 事件 | kvm_run 共享页 | 是（地址/数据/功能号） | KVM 侧有限校验，QEMU 需重验 | 内核↔用户态 |
 | 配置流 | QEMU→KVM 公共层 | 内存区域/ioeventfd 路由/GSI 路由/MSI 数据 | ioctl | VMM 可控 | 对齐/溢出/重叠/flags/长度 | 用户态↔内核 |
-| 请求/kick 流 | KVM 公共层→KVM/arm64 执行环 | 请求位、kick | requests 位图+IPI | 否（host 内部） | 屏障协议 | 无（同域） |
-| EL2 调用流 | KVM/arm64 执行环→EL2 hyp 代码 | TLBI 命令、vCPU 运行 | EL2 内直接调用（VHE） | 否 | — | 无（同 EL） |
+| 请求/kick 流 | KVM 公共层→KVM/arm64 运行循环与陷出处理 | 请求位、kick | requests 位图+IPI | 否（host 内部） | 屏障协议 | 无（同域） |
+| EL2 调用流 | KVM/arm64 运行循环与陷出处理→EL2 hyp 代码 | TLBI 命令、vCPU 运行 | EL2 内直接调用（VHE） | 否 | — | 无（同 EL） |
 | mmu_notifier 流 | Host MM→KVM 公共层 | 回收/迁移范围、新 PTE | mmu_notifier | 否（host 内部） | seq 计数器协议 | 无（同域） |
-| 中断注入流 | KVM/arm64 执行环→vGIC/ITS 模拟 | IRQ 注入请求 | 函数调用 | 间接（guest 影响 IRQ 状态） | vgic 状态机+owner 校验 | 无（同域） |
+| 中断注入流 | KVM/arm64 运行循环与陷出处理→vGIC/ITS 模拟 | IRQ 注入请求 | 函数调用 | 间接（guest 影响 IRQ 状态） | vgic 状态机+owner 校验 | 无（同域） |
 | LR 装载流 | vGIC/ITS 模拟→EL2 hyp 代码→硬件 GIC | LR 内容、VMCR、vPE resident | EL2 硬件寄存器 | 间接 | vgic 状态机 | 软件↔硬件 |
-| host IRQ 流 | 硬件 GIC→KVM/arm64 执行环 | host IRQ/doorbell/maintenance | 硬件中断 | 否 | — | 硬件↔软件 |
-| ITS 命令流 | KVM/arm64 执行环→vGIC/ITS 模拟 | CWRITER 写触发 | MMIO 陷出 | 是（命令内容在 guest RAM） | 命令语义校验（部分） | Guest↔Host |
+| host IRQ 流 | 硬件 GIC→KVM/arm64 运行循环与陷出处理 | host IRQ/doorbell/maintenance | 硬件中断 | 否 | — | 硬件↔软件 |
+| ITS 命令流 | KVM/arm64 运行循环与陷出处理→vGIC/ITS 模拟 | CWRITER 写触发 | MMIO 陷出 | 是（命令内容在 guest RAM） | 命令语义校验（部分） | Guest↔Host |
 | ITS 表流 | vGIC/ITS 模拟↔ITS/LPI 表 | DTE/CTE/ITT/命令队列/pending 表 | memslot HVA copy | 是（guest 直接写表） | ID 范围、可见 GFN（**无只读检查**） | Guest RAM↔内核 |
 | DMA 流 | 物理设备→VFIO/IOMMU/SMMU 驱动→Guest RAM | DMA 读写 | IOVA 翻译 | 设备所有者（不可信） | SMMU 页表+VFIO pin 边界 | 设备↔内存 |
 | MSI 流 | 物理设备→硬件 GIC/ITS | MSI/LPI | ITS 门铃+直投 | 设备所有者 | vLPI 映射 | 设备↔中断 |
 | VFIO 映射流 | QEMU→VFIO/IOMMU/SMMU 驱动 | IOVA 映射/pin | ioctl | VMM | 对齐/回绕/重叠/DMA owner claim | 用户态↔内核 |
 | vhost 配置流 | QEMU→vhost 内核线程 | 内存表/IOTLB 区间 | char dev ioctl | VMM 配置、guest 触发 | umem_access_ok/区间校验 | 用户态↔内核 |
 | vring 数据流 | vhost 内核线程↔Guest RAM | vring 描述符/缓冲 | uaccess | 是（guest 写 vring） | 描述符索引/嵌套/对齐校验 | Guest RAM↔内核 |
-| eventfd 信号流 | KVM/arm64 执行环↔vhost 内核线程 | kick/call | eventfd | guest 触发（kick） | eventfd 机制 | 进程间 |
-| ioeventfd 触发流 | KVM/arm64 执行环→QEMU | MMIO 写命中→eventfd | eventfd | guest 触发（MMIO 写） | datamatch/长度/地址精确匹配 | 内核↔用户态 |
-| MMIO 回填流 | QEMU→KVM/arm64 执行环 | mmio.data 回填值 | kvm_run 共享页 | VMM 可控 | **KVM 不校验**（len 取 ESR） | 用户态↔内核 |
+| eventfd 信号流 | KVM/arm64 运行循环与陷出处理↔vhost 内核线程 | kick/call | eventfd | guest 触发（kick） | eventfd 机制 | 进程间 |
+| ioeventfd 触发流 | KVM/arm64 运行循环与陷出处理→QEMU | MMIO 写命中→eventfd | eventfd | guest 触发（MMIO 写） | datamatch/长度/地址精确匹配 | 内核↔用户态 |
+| MMIO 回填流 | QEMU→KVM/arm64 运行循环与陷出处理 | mmio.data 回填值 | kvm_run 共享页 | VMM 可控 | **KVM 不校验**（len 取 ESR） | 用户态↔内核 |
 
 **两点关键说明**：vhost 与 KVM 无直接内核 API（仅 eventfd 耦合，vhost 用自己的 iotlb 做翻译）；arm64 上"远程 TLB 失效"是 EL2 的 inner-shareable TLBI 广播，不是 request 路径——图中如实反映。
 
-### 2.4 信任边界划分
+### 2.5 信任边界划分
 
 | 边界 ID | 涉及组件 | 信任关系 | 跨越边界的数据 | 必需的安全控制 |
 |---|---|---|---|---|
@@ -236,14 +269,14 @@ flowchart TD
 
 | 威胁（按图内元素名归位） | 类别 | 威胁描述与攻击场景 | 前置条件 | 现有控制 | 验证状态 |
 |---|---|---|---|---|---|
-| KVM/arm64 执行环：PSCI 跨 vCPU 状态覆写 | T | guest 经 CPU_ON 覆写另一 vCPU 的 reset PC/r0/be——VM 内篡改（设计允许） | guest 任意内核权限 | mp_state_lock；语义为 guest 内部事务 | Not Applicable（威胁级别） |
+| KVM/arm64 运行循环与陷出处理：PSCI 跨 vCPU 状态覆写 | T | guest 经 CPU_ON 覆写另一 vCPU 的 reset PC/r0/be——VM 内篡改（设计允许） | guest 任意内核权限 | mp_state_lock；语义为 guest 内部事务 | Not Applicable（威胁级别） |
 | EL2 hyp 代码：S2 walker 并发协议 | T | 并发（shared walker + BBM + RCU 延迟释放）若协议有误，可致页表结构损坏/释放后使用 | 复杂并发时序 | BBM LOCKED PTE、cmpxchg、RCU free、mmu_lock；**无形式化证明** | Under Investigation |
 | KVM 公共层：安全操作无审计 | R | memslot 变更、设备 attach 等安全敏感操作无内核审计日志，多租户管理面不可追溯 | 需要事后取证 | 无（kernel 侧）；VMM 侧日志 | Identified |
-| KVM/arm64 执行环：sysreg 表项错误 | I | `sys_reg_descs` 表项/trap 配置错误 → guest 读/写不应暴露的宿主可见状态 | 表项缺陷 | 未知编码→UNDEF（sys_regs.c:4055-4062）；表驱动；**未全表审计** | Under Investigation |
+| KVM/arm64 运行循环与陷出处理：sysreg 表项错误 | I | `sys_reg_descs` 表项/trap 配置错误 → guest 读/写不应暴露的宿主可见状态 | 表项缺陷 | 未知编码→UNDEF（sys_regs.c:4055-4062）；表驱动；**未全表审计** | Under Investigation |
 | vhost 内核线程：共享 mm 越界 | I | vhost worker `CLONE_VM` 共享 QEMU mm，guest 数据驱动的高权限 worker 若 uaccess 越界可读写 QEMU 进程任意内存 | vhost 使用 + 描述符/iotlb 校验缺陷 | iotlb/umem 区间校验、access_ok；与"vring 描述符回绕"同源 | Under Investigation |
-| KVM/arm64 执行环：S2 映射越界逃逸 | E | guest 诱导 S2 映射越过 memslot 边界（映射非本 VM 页）→ 逃逸 | 缺页路径校验缺陷/memslot 竞态 | 分层校验（IPA 上界、memslot 查找、INVALID 协议、SRCU+seq）；**设计上已封，是最高价值不变量** | Mitigated（设计级） |
+| KVM/arm64 运行循环与陷出处理：S2 映射越界逃逸 | E | guest 诱导 S2 映射越过 memslot 边界（映射非本 VM 页）→ 逃逸 | 缺页路径校验缺陷/memslot 竞态 | 分层校验（IPA 上界、memslot 查找、INVALID 协议、SRCU+seq）；**设计上已封，是最高价值不变量** | Mitigated（设计级） |
 | KVM-VFIO 桥接：VFIO fd 任意挂载 | E | 同进程（mm 相同）内任意 VFIO fd 可 `KVM_DEV_VFIO_FILE_ADD` 挂到 VM——KVM 不校验 fd 所有权链 | 同 mm 线程持有他租户 VFIO fd | 同 mm 检查、group 单次打开、DMA owner claim、no-IOMMU 需 CAP_SYS_RAWIO | 信任假设内 Mitigated；多租户部署 Under Investigation |
-| KVM/arm64 执行环：厂商 hypercall 校验不足 | E | guest 调用 HISI IPIV/PVTIMER/TIMER_EARLY_INJECT 等厂商功能号，参数直接进入 host 处理（hypercalls.c:450-491）——校验面未审计 | 对应 config 开启（本 .config 仅 IPIV 开） | SMCCC filter/firmware bitmap；厂商 handler 各自校验 | Under Investigation |
+| KVM/arm64 运行循环与陷出处理：厂商 hypercall 校验不足 | E | guest 调用 HISI IPIV/PVTIMER/TIMER_EARLY_INJECT 等厂商功能号，参数直接进入 host 处理（hypercalls.c:450-491）——校验面未审计 | 对应 config 开启（本 .config 仅 IPIV 开） | SMCCC filter/firmware bitmap；厂商 handler 各自校验 | Under Investigation |
 | PVM 软件模拟：解析器未审计 | E | guest kernel 运行在物理 EL0，其指令流/页表描述符直接进入 KVM 解析器（`kvm_pvm_read_guest_insn`、shadow S1 walk，mmu.c:2142-2174）——解析器缺陷=host 提权；自认无完整特权隔离（pvm.c:68-74） | PVM 模式启用 | shadow S1 权限投影、walk 校验；**未逐条审计** | Under Investigation（优先级最高待审） |
 
 检查未见落点威胁的进程：**EL2 hyp 代码**（世界切换路径）、**VFIO/IOMMU/SMMU 驱动**、**Host MM**——它们的风险经由数据流/存储条目体现。
