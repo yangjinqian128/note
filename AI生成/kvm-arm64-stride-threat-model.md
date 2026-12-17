@@ -61,7 +61,7 @@ flowchart TD
     KVM(KVM 公共层<br/>ioctl/memslot/io bus/irqfd/ioeventfd/mmu_notifier)
     KVMARM(KVM/arm64 运行循环与陷出处理<br/>run loop/陷出分派/hypercall/PSCI/sysreg/S2 缺页)
     VGICPROC(vGIC/ITS 模拟<br/>vgic.c/vgic-its.c/vgic-mmio)
-    HYP(EL2 hyp 代码<br/>世界切换/TLBI/页表 walker/LR 切换)
+    HYP(EL2 hyp 代码<br/>世界切换/TLBI/LR 切换（临界区）)
     PVM(PVM 软件模拟【V】<br/>shadow S1/指令解码)
     VHOST(vhost 内核线程<br/>共享 QEMU mm)
     KVMBRIDGE(KVM-VFIO 桥接<br/>virt/kvm/vfio.c)
@@ -148,9 +148,10 @@ flowchart TD
     VHOST -.->|"call eventfd"| QEMU
     KVMARM -.->|"ioeventfd 触发流：命中 → eventfd → VMM 动作"| QEMU
     QEMU -->|"MMIO 回填流：mmio.data 随 KVM_RUN 回填"| KVMARM
-    KVMARM -->|"S2 缺页映射/权限更新"| S2
-    HYP --> S2
-    HYP -->|"TLB 维护"| TLB
+    KVMARM -->|"S2 缺页映射/权限更新（walker BBM 写 PTE）"| S2
+    HYP -->|"VTTBR/VTCR 装载（世界切换）"| S2
+    S2 -.->|"硬件 Stage-2 walker 只读（翻译）"| TLB
+    HYP -->|"TLB 维护（失效）"| TLB
     KVMARM --> SLOTS
     KVMARM --> VCPU
     VGICPROC --> VGICST
@@ -169,9 +170,9 @@ flowchart TD
 | 图中元素 | 对应代码 | 职责 | 上游/官方叫法 |
 |---|---|---|---|
 | KVM 公共层 | `virt/kvm/`（kvm_main.c、eventfd.c、irqchip.c、coalesced_mmio.c、dirty_ring.c） | 架构无关的 KVM 核心：ioctl 入口与参数校验、memslot 生命周期、kvm_io_bus 路由、irqfd/ioeventfd、GSI 中断路由、mmu_notifier 回调注册、dirty log | "generic KVM"（通用 KVM 层）——"公共层"是本笔记的中文意译 |
-| KVM/arm64 运行循环与陷出处理 | `arch/arm64/kvm/` 中除 `hyp/`、`vgic/`、`pvm/` 外的代码：arm.c 主循环、handle_exit.c、sys_regs.c、psci.c、hypercalls.c、mmio.c、mmu.c 缺页路径 | vCPU 运行主循环（`kvm_arch_vcpu_ioctl_run`，arm.c:1743）+ 陷出分派（`handle_exit` + `arm_exit_handlers[]`，handle_exit.c:348-513）+ 分派表各 handler 的实现（sysreg/S2 缺页/MMIO/PSCI/SMCCC/WFx 等） | 上游无统称，常称 "vCPU run loop"（主循环）+ "exit handling / trap dispatch"（陷出处理），本笔记合称"运行循环与陷出处理" |
+| KVM/arm64 运行循环与陷出处理 | `arch/arm64/kvm/` 中除 `hyp/`、`vgic/`、`pvm/` 外的代码：arm.c 主循环、handle_exit.c、sys_regs.c、psci.c、hypercalls.c、mmio.c、mmu.c 缺页路径 | vCPU 运行主循环（`kvm_arch_vcpu_ioctl_run`，arm.c:1288）+ 陷出分派（`handle_exit` + `arm_exit_handlers[]`，handle_exit.c:259/372）+ 分派表各 handler 的实现（sysreg/S2 缺页/MMIO/PSCI/SMCCC/WFx 等）+ **S2 页表 walker 调用**（`kvm_pgtable_stage2_map/unmap`，BBM 协议写 PTE；walk 中的 TLBI 经 kvm_call_hyp 进 EL2 临界区） | 上游无统称，常称 "vCPU run loop"（主循环）+ "exit handling / trap dispatch"（陷出处理），本笔记合称"运行循环与陷出处理" |
 | vGIC/ITS 模拟 | `arch/arm64/kvm/vgic/`（vgic.c、vgic-v3.c、vgic-mmio*.c、vgic-its.c） | 软件实现 GICv3 中断状态机（pending/active/优先级/路由）与 ITS 表/命令语义（DTE/CTE/ITT/LPI 注入） | "vGIC"（virtual GIC），官方术语 |
-| EL2 hyp 代码 | `arch/arm64/kvm/hyp/`（VHE 下：vhe/switch.c、vhe/tlb.c、hyp/entry.S、hyp/pgtable.c、hyp/vgic-v3-sr.c；nVHE 下另有 hyp/nvhe/ 全套独立程序） | 世界切换临界区（进出 guest 的上下文保存恢复）、TLBI 原语、S2 页表 walker、LR/APR/VMCR 切换、陷出第一落点过滤（`fixup_guest_exit`，能处理的就地处理并重入 guest） | "hyp code"，**官方术语**（hyp = hypervisor 缩写，内核源码目录即此名） |
+| EL2 hyp 代码 | `arch/arm64/kvm/hyp/`（VHE 下：vhe/switch.c、vhe/tlb.c、hyp/entry.S、hyp/vgic-v3-sr.c；nVHE 下另有 hyp/nvhe/ 全套独立程序） | 世界切换临界区（进出 guest 的上下文保存恢复）、VTTBR/VTCR 装载、TLBI 原语执行、LR/APR/VMCR 切换、陷出第一落点过滤（`fixup_guest_exit`，能处理的就地处理并重入 guest）。**注**：hyp/pgtable.c 的页表 walker 虽在此目录，但编译进内核主体，由运行循环在缺页路径调用 | "hyp code"，**官方术语**（hyp = hypervisor 缩写，内核源码目录即此名） |
 | PVM 软件模拟【V】 | `arch/arm64/kvm/pvm/`（pvm.c、pvm/mmu.c、pvm/exception.c 等） | OLK 厂商模式（`kvm-arm.mode=pvm`）：guest kernel 跑在物理 EL0、无 Stage-2，KVM 以影子 stage-1 + 软件逐条指令解码模拟 TLBI/AT/DC/sysreg 等 | OLK 特性名 "PVM"（与 pKVM 的 protected VM 无关） |
 | vhost 内核线程 | `drivers/vhost/`（vhost.c、net.c、vsock.c、scsi.c）+ `kernel/vhost_task.c` | 内核侧 virtio 后端：以 `vhost_task` 线程（`CLONE_VM` 共享 QEMU mm）处理 vring 描述符，用自有 iotlb/umem 做 GPA→HVA 翻译，与 KVM 仅经 eventfd 耦合 | "vhost"，官方术语 |
 | KVM-VFIO 桥接 | `virt/kvm/vfio.c` | 维护 VM 关联的 VFIO fd 链表、coherency 标志、设备 assign 通知（arm64 上 `kvm_arch_start/end_assignment` 为空实现） | 上游称 "KVM-VFIO device" |

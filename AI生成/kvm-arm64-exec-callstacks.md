@@ -259,6 +259,8 @@ kvm_arch_vcpu_load → last_vcpu_ran 检查 → __kvm_flush_cpu_context  vhe/tlb
 
 ### 4.3 Stage-2 页表操作（BBM 协议）
 
+> 归属说明：walker（hyp/pgtable.c）编译进内核主体，由**运行循环**在缺页路径调用（普通内核上下文，持 mmu_lock）；只有 walk 过程中的 TLBI 经 `kvm_call_hyp` 短暂进入 EL2 临界区。因此本节栈帧的执行者 = §2 运行循环，TLBI 帧 = 本节开头 hyp。
+
 ```
 kvm_pgtable_stage2_map              hyp/pgtable.c:1040（walk: TABLE_PRE|LEAF）
  └─ 叶子映射：stage2_map_walker_try_leaf

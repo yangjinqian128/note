@@ -97,6 +97,8 @@ switch.h:287       write_sysreg_s(host_ctxt.HCRX, SYS_HCRX_EL2)  ← 还现场�
 
 ## 7. 修复方案
 
+https://lore.kernel.org/linux-efi/20260703100135.2512312-12-ruanjinjie@huawei.com/
+
 把 TALLINT 折进 `hcrx` 草稿统一回写，并把 host 现场保存挪到任何 HCRX 修改之前：
 
 ```c
