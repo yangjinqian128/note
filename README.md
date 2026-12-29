@@ -20,7 +20,8 @@ KVM/arm64 虚拟化与中断子系统学习笔记,按内容分 7 个主题组织
 - [X86 vs ARM64:LPI/vLPI 中断机制深度对比](中断与GIC/x86_vs_arm64_lpi_vlpi_comparison.md)
 - [KVM_DEV_ARM_VGIC_GRP_CPU_SYSREGS 通道解析](中断与GIC/vgic_cpu_sysregs_ioctl.md)
 - [arm64 IPI 时延测试驱动](中断与GIC/ipi-latency-driver-report.md)
-- [GICv5 专题](中断与GIC/gicv5/):架构与实现、内存表、IWB 驱动、SGI/vSGI、VMOVP、内核中断数据结构(6 篇)
+- [GICv5 专题](中断与GIC/gicv5/):架构与实现、内存表、IWB 驱动、SGI/vSGI、VMOVP、内核中断数据结构、主线补丁集合入情况(7 篇)
+- [GICv5 主线补丁集合入情况](中断与GIC/gicv5/gicv5-upstream-patchsets.md)
 
 ## [设备直通](设备直通/) — VFIO 直通与 I/O 虚拟化
 
